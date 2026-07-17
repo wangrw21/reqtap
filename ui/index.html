@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ReqTap — 代理拦截调试</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app">
+        <header class="header">
+            <div class="logo">
+                <span class="logo-icon">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M8 3 4 7l4 4"/>
+                        <path d="M4 7h16"/>
+                        <path d="m16 21 4-4-4-4"/>
+                        <path d="M20 17H4"/>
+                    </svg>
+                </span>
+                <span class="logo-text">ReqTap</span>
+            </div>
+            <nav class="nav">
+                <button class="nav-btn active" data-tab="traffic">流量</button>
+                <button class="nav-btn" data-tab="rules">规则</button>
+                <button class="nav-btn" data-tab="settings">设置</button>
+            </nav>
+            <div class="status">
+                <span class="status-dot online" id="statusDot"></span>
+                <span id="statusText">运行中</span>
+            </div>
+        </header>
+
+        <main class="main">
+            <!-- Traffic Tab -->
+            <div class="tab-content active" id="tab-traffic">
+                <div class="toolbar">
+                    <div class="search-wrap">
+                        <input type="text" id="searchInput" placeholder="多规则搜索：空格分隔，例： method:GET foo -bar re:^https status:2xx blocked" class="search-input">
+                        <button type="button" id="searchHelpBtn" class="search-help" title="查看搜索语法">?</button>
+                    </div>
+                    <button id="liveBtn" class="btn btn-live" title="默认关闭。开启后通过 WebSocket 实时推送新流量；关闭节省服务端推送开销">实时推送</button>
+                    <button id="refreshTrafficBtn" class="btn">刷新</button>
+                    <button id="clearBtn" class="btn btn-danger">清空</button>
+                    <button id="pauseBtn" class="btn">暂停</button>
+                    <span id="trafficCount" class="count">0 条记录</span>
+                </div>
+                <div class="search-feedback">
+                    <span id="searchChips"></span>
+                    <span class="search-feedback-hint">点击任意规则词 x 移除</span>
+                </div>
+
+                <div id="searchHelp" class="search-help-popup" style="display:none">
+                    <div class="popup-header">搜索语法 <button class="modal-close" onclick="document.getElementById('searchHelp').style.display='none'">&times;</button></div>
+                    <table class="help-table">
+                        <tr><td><code>foo</code></td><td>URL / 方法 / 状态中包含 foo<br>子串、不区分大小写</td></tr>
+                        <tr><td><code>-foo</code></td><td><b>排除</b>含 foo 的条目</td></tr>
+                        <tr><td><code>method:GET</code></td><td>方法为 GET，不区分大小写</td></tr>
+                        <tr><td><code>status:200</code></td><td>状态码精确匹配</td></tr>
+                        <tr><td><code>status:2xx</code></td><td>状态码 2xx（通配，×仅限 1 个字母）</td></tr>
+                        <tr><td><code>re:</code>PATTERN</td><td>URL/方法/状态/body 按 PATTERN 正则匹配</td></tr>
+                        <tr><td><code>-re:PATTERN</code></td><td>正则不匹配</td></tr>
+                        <tr><td><code>blocked</code> <code>mocked</code> <code>hooked</code></td><td>仅含对应标记的条目</td></tr>
+                        <tr><td><code>-blocked</code> 等</td><td>排除标记条目</td></tr>
+                        <tr><td><code>Cookie:</code>val</code></td><td>请求/响应头中 key 包含 Cookie 且 value 含 val</td></tr>
+                        <tr><td><code>空格 / ， 、</code></td><td>分隔多个规则，多条之间为 <b>AND</b> 组合</td></tr>
+                    </table>
+                    <div class="help-examples">
+                        <b>例：</b><code>method:POST api -re:stats</code> “方法为 POST 且 URL/api/body 含 api，且不匹配 "stats” 正则”<br>
+                        <code>status:4xx -mocked</code> “4xx 错误但非 Mock 返回的”
+                    </div>
+                </div>
+                <div class="traffic-container">
+                    <div class="traffic-list" id="trafficList"></div>
+                    <div class="traffic-detail" id="trafficDetail">
+                        <div class="empty-state">选择一条记录查看详情</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Rules Tab -->
+            <div class="tab-content" id="tab-rules">
+                <div class="toolbar">
+                    <button id="addRuleBtn" class="btn btn-primary">＋ 新建规则</button>
+                    <button id="saveRulesBtn" class="btn btn-success">保存规则</button>
+                    <span class="count" id="rulesCount">0 条规则</span>
+                </div>
+                <div id="rulesList" class="rules-list"></div>
+            </div>
+
+            <!-- Settings Tab -->
+            <div class="tab-content" id="tab-settings">
+                <div class="settings-card">
+                    <h3>代理设置</h3>
+                    <div class="setting-row">
+                        <label>代理地址</label>
+                        <span class="setting-value" id="proxyAddr">127.0.0.1:9090</span>
+                    </div>
+                    <div class="setting-row">
+                        <label>API 地址</label>
+                        <span class="setting-value" id="apiAddr">127.0.0.1:9091</span>
+                    </div>
+                </div>
+                <div class="settings-card">
+                    <h3>CA 证书</h3>
+                    <p>安装此证书到系统信任链，HTTPS 拦截才能正常工作</p>
+                    <a href="/api/ca/download" class="btn btn-primary">下载 CA 证书</a>
+                    <div class="ca-install-help">
+                        <h4>安装说明</h4>
+                        <p><strong>Windows:</strong> 双击 ca.crt → 安装证书 → 本地计算机 → 受信任的根证书颁发机构</p>
+                        <p><strong>macOS:</strong> 双击 ca.crt → 钥匙串访问 → 系统 → 始终信任</p>
+                        <p><strong>浏览器:</strong> 设置 → 隐私与安全 → 管理证书 → 导入</p>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <!-- Rule Editor Modal -->
+        <div class="modal-overlay" id="ruleModal" style="display:none">
+            <div class="modal">
+                <div class="modal-header">
+                    <h3 id="modalTitle">新建规则</h3>
+                    <button class="modal-close" id="modalClose">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label>规则名称</label>
+                        <input type="text" id="ruleName" placeholder="如：修改用户接口">
+                    </div>
+                    <div class="form-group">
+                        <label>匹配类型</label>
+                        <select id="ruleMatchType">
+                            <option value="url_contains">URL 包含</option>
+                            <option value="url_regex">URL 正则</option>
+                            <option value="url_exact">URL 精确匹配</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>匹配值</label>
+                        <input type="text" id="ruleMatchValue" placeholder="如：/api/user/info">
+                    </div>
+                    <div class="form-group">
+                        <label>执行动作</label>
+                        <select id="ruleAction">
+                            <option value="modify_response">修改响应</option>
+                            <option value="modify_request">修改请求</option>
+                            <option value="mock">Mock 返回</option>
+                            <option value="block">阻断请求</option>
+                            <option value="redirect">重定向请求</option>
+                        </select>
+                    </div>
+
+                    <!-- Modify Response Config -->
+                    <div id="config-modify_response" class="action-config">
+                        <div class="form-group">
+                            <label>Body 替换（每行一个，格式：查找==>替换）</label>
+                            <textarea id="modRespBodyReplace" rows="4" placeholder='"vip":0==>\"vip\":1'></textarea>
+                        </div>
+                        <div class="form-group">
+                            <label>添加响应头（每行一个，格式：Key: Value）</label>
+                            <textarea id="modRespHeaders" rows="2" placeholder="X-Custom: value"></textarea>
+                        </div>
+                    </div>
+
+                    <!-- Modify Request Config -->
+                    <div id="config-modify_request" class="action-config" style="display:none">
+                        <div class="form-group">
+                            <label>Body 替换</label>
+                            <textarea id="modReqBodyReplace" rows="4" placeholder='"old":"value"==>\"new\":\"value\"'></textarea>
+                        </div>
+                        <div class="form-group">
+                            <label>添加请求头</label>
+                            <textarea id="modReqHeaders" rows="2" placeholder="X-Custom: value"></textarea>
+                        </div>
+                    </div>
+
+                    <!-- Mock Config -->
+                    <div id="config-mock" class="action-config" style="display:none">
+                        <div class="form-group">
+                            <label>状态码</label>
+                            <input type="number" id="mockStatusCode" value="200">
+                        </div>
+                        <div class="form-group">
+                            <label>Content-Type</label>
+                            <input type="text" id="mockContentType" value="application/json">
+                        </div>
+                        <div class="form-group">
+                            <label>响应 Body</label>
+                            <textarea id="mockBody" rows="4" placeholder='{"key": "value"}'></textarea>
+                        </div>
+                    </div>
+
+                    <!-- Block Config -->
+                    <div id="config-block" class="action-config" style="display:none">
+                        <div class="form-group">
+                            <label>状态码</label>
+                            <input type="number" id="blockStatusCode" value="403">
+                        </div>
+                    </div>
+
+                    <!-- Redirect Config -->
+                    <div id="config-redirect" class="action-config" style="display:none">
+                        <div class="form-group">
+                            <label>重定向目标 URL</label>
+                            <input type="text" id="redirectUrl" placeholder="如：https://example.com/new/path">
+                            <p style="font-size:11px;color:var(--text-muted);margin-top:4px;">匹配的请求将被转发到此地址</p>
+                        </div>
+                    </div>
+
+                    <hr style="border:none;border-top:1px solid var(--border);margin:18px 0;">
+
+                    <!-- Forward (副本转发) — 独立于主动作，任何动作都可勾选 -->
+                    <div id="forward-panel" class="form-group" style="display:flex;align-items:center;gap:8px;">
+                        <input type="checkbox" id="forwardEnabled" style="width:auto;">
+                        <label for="forwardEnabled" style="margin:0;font-weight:600;">附加：转发副本到自定义地址</label>
+                        <span style="font-size:11px;color:var(--text-muted);">（对所有动作生效，勾选后把匹配到的请求复制一份异步发往下面地址）</span>
+                    </div>
+                    <div id="forward-detail" style="display:none;padding-left:8px;border-left:2px solid var(--border);margin-bottom:8px;">
+                        <div class="form-group">
+                            <label>转发请求</label>
+                            <input type="text" id="forwardUrl" placeholder="如：https://your-server/webhook">
+                            <p style="font-size:11px;color:var(--text-muted);margin-top:4px;">匹配的请求会复制一份异步 POST 到此地址，头 X-ReqTap-Forwarded-From 带原始 URL</p>
+                        </div>
+                        <div class="form-group">
+                            <label>HTTP Method（可选，默认沿用原请求方法）</label>
+                            <input type="text" id="forwardMethod" placeholder="如：POST，留空则用原请求方法">
+                        </div>
+                        <div class="form-group">
+                            <label>额外请求头（每行一个，格式 Key: Value）</label>
+                            <textarea id="forwardHeaders" rows="2" placeholder="X-ReqTap-Copy: true"></textarea>
+                        </div>
+                        <div class="form-group">
+                            <label>转发响应</label>
+                            <input type="text" id="forwardRespUrl" placeholder="留空不转发响应">
+                            <p style="font-size:11px;color:var(--text-muted);margin-top:4px;">填写后用 POST 把响应内容（状态码/响应头/响应体）发到此地址，X-ReqTap-Response-Status 带原始状态码，body 为解压后的响应体；为易解压，上游强制改为 gzip。留空则不转发响应。</p>
+                        </div>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn" id="modalCancel">取消</button>
+                    <button class="btn btn-primary" id="modalSave">保存</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>
