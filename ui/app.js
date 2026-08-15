@@ -327,9 +327,9 @@ function showTrafficDetail(id) {
     }
 
     if (item.resp_body_base64) {
-        html += renderMediaBody('Response Body', item.resp_body_base64, item.resp_headers);
+        html += renderMediaBody('Response Body', item.resp_body_base64, item.resp_headers, item.id);
     } else if (item.resp_body) {
-        html += `<div class="detail-section"><h4>Response Body</h4><div class="detail-body">${tryFormatJson(item.resp_body)}</div></div>`;
+        html += `<div class="detail-section"><h4>Response Body <button class="copy-section-btn" onclick="copyRespBody('${item.id}')">复制</button></h4><div class="detail-body">${tryFormatJson(item.resp_body)}</div></div>`;
     } else if (item.status_code) {
         const emptyHint = item.status_code === 304 ? '304 Not Modified'
             : item.status_code === 204 ? '204 No Content'
@@ -871,6 +871,18 @@ function copyText(text) {
     });
 }
 
+// 复制 Response Body：文本体直接复制原文，媒体体复制 base64 编码。
+function copyRespBody(id) {
+    const item = trafficData.find(t => t.id === id);
+    if (!item) return;
+    const body = item.resp_body || item.resp_body_base64 || '';
+    if (!body) {
+        showToast('响应体为空');
+        return;
+    }
+    copyText(body);
+}
+
 // ====== 复制菜单 ======
 function toggleCopyMenu(dropId, toggleId) {
     const drop = document.getElementById(dropId);
@@ -974,7 +986,7 @@ function mimeOfContentType(ct) {
 }
 
 // 媒体类型（image/audio/video）响应体：以 base64 data URI 方式渲染为可预览的媒体。
-function renderMediaBody(title, base64, headers) {
+function renderMediaBody(title, base64, headers, id) {
     const ct = getHeaderValue(headers, 'Content-Type') || 'application/octet-stream';
     const mime = mimeOfContentType(ct) || 'application/octet-stream';
     const dataUri = `data:${mime};base64,${base64}`;
@@ -995,8 +1007,9 @@ function renderMediaBody(title, base64, headers) {
 
     const approxBytes = Math.floor(base64.length * 3 / 4);
     const meta = `<div class="media-meta">${escapeHtml(ct)} · 约 ${approxBytes} 字节 · <a href="${dataUri}" download>下载</a> · <a href="${dataUri}" target="_blank" rel="noopener">新窗口打开</a></div>`;
+    const copyBtn = id ? ` <button class="copy-section-btn" onclick="copyRespBody('${id}')">复制</button>` : '';
 
-    return `<div class="detail-section"><h4>${escapeHtml(title)}</h4>${inner}${meta}</div>`;
+    return `<div class="detail-section"><h4>${escapeHtml(title)}${copyBtn}</h4>${inner}${meta}</div>`;
 }
 
 // 图片加载完成后显示真实像素尺寸；1×1 透明图给出明确提示。
