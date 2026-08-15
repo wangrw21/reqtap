@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -17,14 +16,16 @@ import (
 	"reqtap/cert"
 	"reqtap/config"
 	"reqtap/hook"
+	"reqtap/logx"
 	"reqtap/store"
 )
 
 type Proxy struct {
-	ca       *cert.CA
+	ca        *cert.CA
 	certCache *cert.Cache
-	engine   *hook.Engine
-	traffic  *store.TrafficStore
+	engine    *hook.Engine
+	traffic   *store.TrafficStore
+	logger    *store.AccessLogger
 
 	listener net.Listener
 	server   *http.Server
@@ -38,12 +39,13 @@ type Proxy struct {
 	upstreamTransport *http.Transport
 }
 
-func New(ca *cert.CA, engine *hook.Engine, traffic *store.TrafficStore) *Proxy {
+func New(ca *cert.CA, engine *hook.Engine, traffic *store.TrafficStore, logger *store.AccessLogger) *Proxy {
 	p := &Proxy{
-		ca:        ca,
-		certCache: cert.NewCache(ca),
-		engine:    engine,
-		traffic:   traffic,
+		ca:                ca,
+		certCache:         cert.NewCache(ca),
+		engine:            engine,
+		traffic:           traffic,
+		logger:            logger,
 		upstreamTransport: newUpstreamTransport(),
 	}
 	atomic.StoreInt32(&p.enabled, 1)
@@ -70,8 +72,8 @@ func (p *Proxy) Start() error {
 	cfg := config.Get()
 
 	p.server = &http.Server{
-		Addr:    cfg.ProxyAddr,
-		Handler: http.HandlerFunc(p.handleRequest),
+		Addr:         cfg.ProxyAddr,
+		Handler:      http.HandlerFunc(p.handleRequest),
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			return context.WithValue(ctx, "conn_time", time.Now())
@@ -84,11 +86,11 @@ func (p *Proxy) Start() error {
 	}
 	p.listener = listener
 
-	log.Printf("[Proxy] listening on %s", cfg.ProxyAddr)
+	logx.Infof("Proxy", "listening on %s", cfg.ProxyAddr)
 
 	go func() {
 		if err := p.server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			log.Printf("[Proxy] serve error: %v", err)
+			logx.Errorf("Proxy", "serve error: %v", err)
 		}
 	}()
 
@@ -130,10 +132,10 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	startTime := time.Now()
 	entry := &store.TrafficEntry{
-		ID:        store.GenerateID(),
-		Timestamp: startTime.UnixMilli(),
-		Method:    r.Method,
-		URL:       r.URL.String(),
+		ID:         store.GenerateID(),
+		Timestamp:  startTime.UnixMilli(),
+		Method:     r.Method,
+		URL:        r.URL.String(),
 		ReqHeaders: headersToMap(r.Header),
 	}
 
@@ -159,7 +161,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		entry.RespBody = string(body)
 		mockResp.Body = io.NopCloser(bytes.NewReader(body))
 		entry.Duration = time.Since(startTime).Milliseconds()
-		p.traffic.Add(entry)
+		p.record(entry)
 		writeMockResponse(w, mockResp)
 		return
 	}
@@ -167,7 +169,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.forwardHTTP(r)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("Forward error: %v", err), http.StatusBadGateway)
-		p.traffic.Add(entry)
+		p.record(entry)
 		return
 	}
 	defer resp.Body.Close()
@@ -178,13 +180,13 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	entry.RespHeaders = headersToMap(resp.Header)
 	rawBody, _ := readBodyWithLimit(resp.Body, config.HookBodyLimit)
 	body := decodeBodyForStorage(resp, rawBody)
-	entry.RespBody = string(body)
+	setResponseBody(entry, resp.Header.Get("Content-Type"), body)
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	entry.Duration = time.Since(startTime).Milliseconds()
 
-	p.traffic.Add(entry)
+	p.record(entry)
 	writeResponse(w, resp)
 }
 
@@ -212,6 +214,16 @@ func headersToMap(h http.Header) map[string]string {
 		}
 	}
 	return m
+}
+
+// record 将请求记录写入内存流量库，并按日志白名单决定是否落盘。
+func (p *Proxy) record(entry *store.TrafficEntry) {
+	p.traffic.Add(entry)
+	if p.logger != nil {
+		if err := p.logger.Log(entry); err != nil {
+			logx.Errorf("Logger", "write log: %v", err)
+		}
+	}
 }
 
 func readBodyWithLimit(body io.Reader, limit int64) ([]byte, error) {

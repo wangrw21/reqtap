@@ -671,6 +671,81 @@ body {
     overflow-y: auto;
     line-height: 1.55;
 }
+.detail-body-empty {
+    color: var(--text-muted);
+    font-style: italic;
+    white-space: normal;
+}
+
+/* ---------- 媒体响应体预览 ---------- */
+.media-preview {
+    display: block;
+    max-width: 100%;
+    border-radius: var(--radius);
+    border: 1px solid var(--border-soft);
+    background: var(--bg-secondary);
+}
+.media-image {
+    image-rendering: -webkit-optimize-contrast;
+}
+.media-image-box {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 48px;
+    min-height: 48px;
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    padding: 8px;
+    /* 棋盘格背景，让透明图片（如 1×1 追踪像素）也能被看出来 */
+    background-color: #131722;
+    background-image:
+        linear-gradient(45deg, rgba(255,255,255,0.06) 25%, transparent 25%),
+        linear-gradient(-45deg, rgba(255,255,255,0.06) 25%, transparent 25%),
+        linear-gradient(45deg, transparent 75%, rgba(255,255,255,0.06) 75%),
+        linear-gradient(-45deg, transparent 75%, rgba(255,255,255,0.06) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.media-image-box img.media-image {
+    display: block;
+    max-width: 100%;
+    border: none;
+    background: transparent;
+}
+.media-dim {
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.media-audio,
+.media-video {
+    width: 100%;
+}
+.media-download {
+    display: inline-block;
+    padding: 10px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--accent);
+    text-decoration: none;
+    font-size: 12.5px;
+}
+.media-download:hover {
+    background: var(--bg-hover);
+}
+.media-meta {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    word-break: break-all;
+}
+.media-meta a {
+    color: var(--accent);
+    text-decoration: none;
+}
+.media-meta a:hover {
+    text-decoration: underline;
+}
 
 /* ---------- Empty state ---------- */
 .empty-state {

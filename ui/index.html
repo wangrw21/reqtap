@@ -40,6 +40,7 @@
                         <button type="button" id="searchHelpBtn" class="search-help" title="查看搜索语法">?</button>
                     </div>
                     <button id="liveBtn" class="btn btn-live" title="默认关闭。开启后通过 WebSocket 实时推送新流量；关闭节省服务端推送开销">实时推送</button>
+                    <button id="logToggleBtn" class="btn" title="启用后按日志白名单把请求记录写入 logs/app.log；白名单为空则记录所有">启用日志</button>
                     <button id="refreshTrafficBtn" class="btn">刷新</button>
                     <button id="clearBtn" class="btn btn-danger">清空</button>
                     <button id="pauseBtn" class="btn">暂停</button>
@@ -111,6 +112,16 @@
                         <p><strong>macOS:</strong> 双击 ca.crt → 钥匙串访问 → 系统 → 始终信任</p>
                         <p><strong>浏览器:</strong> 设置 → 隐私与安全 → 管理证书 → 导入</p>
                     </div>
+                </div>
+                <div class="settings-card">
+                    <h3>日志白名单</h3>
+                    <p>仅把命中白名单的请求记录写入 <code id="logFilePath">logs/app.log</code>；白名单留空则记录所有请求。支持 <code>%</code> 模糊匹配，例如 <code>%api%</code>。</p>
+                    <p>当前日志状态：<strong id="logStatusText" style="color:var(--danger);">已暂停</strong>，请到「流量」界面按钮栏点击「启用日志」开始记录。</p>
+                    <div class="form-group">
+                        <label>URL 白名单（每行一个）</label>
+                        <textarea id="logPatterns" rows="6" placeholder="%api/user%&#10;%.example.com%"></textarea>
+                    </div>
+                    <button id="saveLogBtn" class="btn btn-primary">保存日志配置</button>
                 </div>
             </div>
         </main>
@@ -244,6 +255,6 @@
         </div>
     </div>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=20260815"></script>
 </body>
 </html>

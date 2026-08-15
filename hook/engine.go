@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"sync"
 	"time"
+
+	"reqtap/logx"
 )
 
 type Engine struct {
@@ -217,7 +218,7 @@ func (e *Engine) RuleCount() int {
 func forwardRequest(method, destURL string, body []byte, hdr http.Header, extra map[string]string, srcURL string) {
 	fwdReq, err := http.NewRequest(method, destURL, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[Forward] build request to %s: %v", destURL, err)
+		logx.Errorf("Forward", "build request to %s: %v", destURL, err)
 		return
 	}
 	// 复制原请求头
@@ -238,12 +239,12 @@ func forwardRequest(method, destURL string, body []byte, hdr http.Header, extra 
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(fwdReq)
 	if err != nil {
-		log.Printf("[Forward] send %s %s: %v", method, destURL, err)
+		logx.Warnf("Forward", "send %s %s: %v", method, destURL, err)
 		return
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
-	log.Printf("[Forward] %s -> %s  src=%s  status=%d", method, destURL, srcURL, resp.StatusCode)
+	logx.Debugf("Forward", "%s -> %s  src=%s  status=%d", method, destURL, srcURL, resp.StatusCode)
 }
 
 // forwardResponse 把响应副本（状态码/响应头/响应体）异步 POST 到目标地址。
@@ -251,7 +252,7 @@ func forwardRequest(method, destURL string, body []byte, hdr http.Header, extra 
 func forwardResponse(destURL string, status int, hdr http.Header, body []byte, extra map[string]string, srcURL string) {
 	fwdReq, err := http.NewRequest("POST", destURL, bytes.NewReader(body))
 	if err != nil {
-		log.Printf("[Forward-Resp] build request to %s: %v", destURL, err)
+		logx.Errorf("Forward-Resp", "build request to %s: %v", destURL, err)
 		return
 	}
 	for k, vs := range hdr {
@@ -274,12 +275,12 @@ func forwardResponse(destURL string, status int, hdr http.Header, body []byte, e
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(fwdReq)
 	if err != nil {
-		log.Printf("[Forward-Resp] send %s: %v", destURL, err)
+		logx.Warnf("Forward-Resp", "send %s: %v", destURL, err)
 		return
 	}
 	defer resp.Body.Close()
 	io.Copy(io.Discard, resp.Body)
-	log.Printf("[Forward-Resp] -> %s  src=%s  status=%d  resp_bytes=%d  fwd_status=%d",
+	logx.Debugf("Forward-Resp", "-> %s  src=%s  status=%d  resp_bytes=%d  fwd_status=%d",
 		destURL, srcURL, status, len(body), resp.StatusCode)
 }
 

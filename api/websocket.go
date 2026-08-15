@@ -1,18 +1,18 @@
 package api
 
 import (
-	"log"
 	"net/http"
 	"time"
 
 	"reqtap/config"
+	"reqtap/logx"
 	"reqtap/store"
 )
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		log.Printf("[WS] upgrade: %v", err)
+		logx.Errorf("WS", "upgrade: %v", err)
 		return
 	}
 	defer conn.Close()

@@ -16,7 +16,10 @@ type TrafficEntry struct {
 	StatusCode  int               `json:"status_code"`
 	RespHeaders map[string]string `json:"resp_headers"`
 	RespBody    string            `json:"resp_body"`
-	Duration    int64             `json:"duration"`
+	// RespBodyBase64 当响应体为媒体类型（image/audio/video）时，存 base64 编码，
+	// 供前端以媒体格式预览，避免二进制字节转字符串后显示为乱码。
+	RespBodyBase64 string `json:"resp_body_base64,omitempty"`
+	Duration       int64  `json:"duration"`
 	Hooked      bool              `json:"hooked"`
 	Blocked     bool              `json:"blocked"`
 	Mocked      bool              `json:"mocked"`

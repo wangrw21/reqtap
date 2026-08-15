@@ -2,14 +2,15 @@ package api
 
 import (
 	"encoding/json"
-	"log"
 	"net/http"
 	"strings"
 
 	"reqtap/cert"
 	"reqtap/config"
 	"reqtap/hook"
+	"reqtap/logx"
 	"reqtap/store"
+	"reqtap/ui"
 
 	"github.com/gorilla/websocket"
 )
@@ -19,17 +20,19 @@ type Server struct {
 	trafficStore *store.TrafficStore
 	ca           *cert.CA
 	persistence  *store.Persistence
+	logger       *store.AccessLogger
 	apiAddr      string
 	upgrader     websocket.Upgrader
 }
 
-func NewServer(engine *hook.Engine, trafficStore *store.TrafficStore, ca *cert.CA, persistence *store.Persistence) *Server {
+func NewServer(engine *hook.Engine, trafficStore *store.TrafficStore, ca *cert.CA, persistence *store.Persistence, logger *store.AccessLogger) *Server {
 	cfg := config.Get()
 	return &Server{
 		engine:       engine,
 		trafficStore: trafficStore,
 		ca:           ca,
 		persistence:  persistence,
+		logger:       logger,
 		apiAddr:      cfg.APIAddr,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
@@ -43,7 +46,7 @@ func (s *Server) saveRules() {
 		Rules:   s.engine.GetRules(),
 	}
 	if err := s.persistence.Save(store); err != nil {
-		log.Printf("[API] save rules failed: %v", err)
+		logx.Errorf("API", "save rules failed: %v", err)
 	}
 }
 
@@ -56,18 +59,29 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/rules/", s.handleRuleDetail)
 	mux.HandleFunc("/api/ca/", s.handleCA)
 	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/logging", s.handleLogging)
 	mux.HandleFunc("/api/ws", s.handleWebSocket)
-	mux.Handle("/", http.FileServer(http.Dir("ui")))
+	mux.Handle("/", noCacheHandler(http.FileServer(ui.Assets())))
 
-	log.Printf("[API] listening on %s", s.apiAddr)
+	logx.Infof("API", "listening on %s", s.apiAddr)
 
 	go func() {
 		if err := http.ListenAndServe(s.apiAddr, corsMiddleware(mux)); err != nil {
-			log.Printf("[API] serve error: %v", err)
+			logx.Errorf("API", "serve error: %v", err)
 		}
 	}()
 
 	return nil
+}
+
+// noCacheHandler 禁止静态资源被浏览器缓存，避免更新 UI 后用户仍使用旧 JS/CSS。
+func noCacheHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
@@ -193,6 +207,52 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"rules":      s.engine.RuleCount(),
 		"traffic":    s.trafficStore.Count(),
 	})
+}
+
+func (s *Server) handleLogging(w http.ResponseWriter, r *http.Request) {
+	if s.logger == nil {
+		http.Error(w, "logging not available", http.StatusServiceUnavailable)
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		jsonResponse(w, s.loggingResponse())
+
+	case http.MethodPut:
+		var body struct {
+			Enabled  *bool    `json:"enabled"`
+			Patterns []string `json:"patterns"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		cfg := s.logger.GetConfig()
+		if body.Enabled != nil {
+			cfg.Enabled = *body.Enabled
+		}
+		if body.Patterns != nil {
+			cfg.Patterns = body.Patterns
+		}
+		if err := s.logger.SetConfig(cfg); err != nil {
+			writeAPIError(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		jsonResponse(w, s.loggingResponse())
+
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) loggingResponse() map[string]interface{} {
+	return map[string]interface{}{
+		"enabled":  s.logger.Enabled(),
+		"patterns": s.logger.Patterns(),
+		"log_file": s.logger.LogFile(),
+	}
 }
 
 func jsonResponse(w http.ResponseWriter, data interface{}) {

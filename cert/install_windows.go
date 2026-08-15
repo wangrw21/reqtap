@@ -3,17 +3,23 @@
 package cert
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+
+	"reqtap/logx"
 )
 
 // installCA 在 Windows 上将 CA 证书安装到受信任的根证书颁发机构。
 // 策略：
-//   1. 先尝试 LocalMachine\Root（全机生效，需管理员）
-//   2. 失败则退到 CurrentUser\Root（仅当前用户，Edge/Chrome 可用）
+//  1. 先尝试 LocalMachine\Root（全机生效，需管理员）
+//  2. 失败则退到 CurrentUser\Root（仅当前用户，Edge/Chrome 可用）
+//
 // 返回人类可读的安装结果。
 func installCA(certPEM []byte) string {
 	// 先将 PEM 写入临时文件，certutil 从文件读取比从管道更可靠
@@ -33,10 +39,10 @@ func installCA(certPEM []byte) string {
 	cmd := exec.Command("certutil", "-addstore", "-f", "Root", tmpFile)
 	output, err := cmd.CombinedOutput()
 	if err == nil {
-		log.Printf("[CertInstall] LocalMachine\\Root 安装成功")
+		logx.Infof("CertInstall", "LocalMachine\\Root 安装成功")
 		return "已安装到 LocalMachine\\Root（全机生效）"
 	}
-	log.Printf("[CertInstall] LocalMachine 安装失败 (可能需要管理员): %s", string(output))
+	logx.Warnf("CertInstall", "LocalMachine 安装失败 (可能需要管理员): %s", string(output))
 
 	// 策略 2：用 RunAs 提权重试 LocalMachine\Root
 	cmd = exec.Command("certutil", "-addstore", "-f", "Root", tmpFile)
@@ -44,19 +50,19 @@ func installCA(certPEM []byte) string {
 		fmt.Sprintf("Start-Process certutil -ArgumentList '-addstore','-f','Root','%s' -Verb RunAs -Wait -WindowStyle Hidden", tmpFile))
 	output, err = cmd.CombinedOutput()
 	if err == nil {
-		log.Printf("[CertInstall] 通过 UAC 提权安装到 LocalMachine\\Root 成功")
+		logx.Infof("CertInstall", "通过 UAC 提权安装到 LocalMachine\\Root 成功")
 		return "已通过 UAC 提权安装到 LocalMachine\\Root（全机生效）"
 	}
-	log.Printf("[CertInstall] UAC 提权安装失败: %s", string(output))
+	logx.Warnf("CertInstall", "UAC 提权安装失败: %s", string(output))
 
 	// 策略 3：CurrentUser\Root（不需要管理员）——Edge/Chrome 也可使用
 	cmd = exec.Command("certutil", "-user", "-addstore", "-f", "Root", tmpFile)
 	output, err = cmd.CombinedOutput()
 	if err == nil {
-		log.Printf("[CertInstall] CurrentUser\\Root 安装成功")
+		logx.Infof("CertInstall", "CurrentUser\\Root 安装成功")
 		return "已安装到 CurrentUser\\Root（当前用户，Edge/Chrome 可用）"
 	}
-	log.Printf("[CertInstall] CurrentUser 安装失败: %s", string(output))
+	logx.Warnf("CertInstall", "CurrentUser 安装失败: %s", string(output))
 
 	// 所有策略都失败，返回手动安装指引
 	return fmt.Sprintf(
@@ -68,31 +74,41 @@ func installCA(certPEM []byte) string {
 	)
 }
 
-// alreadyInstalled 检查 CA 证书是否已经在受信任的根证书存储中。
+// alreadyInstalled 检查当前 CA 证书是否已经安装在受信任根中。
+// 通过 SHA1 指纹比对，避免同名旧 CA 导致误判为“已安装”。
 func alreadyInstalled(certPEM []byte) bool {
-	// 使用 certutil -verifystore 检查
-	// 简单方案：通过 certutil -store Root 搜索 "ReqTap" 字符串
-	cmd := exec.Command("certutil", "-store", "Root")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		cmd = exec.Command("certutil", "-user", "-store", "Root")
-		output, err = cmd.CombinedOutput()
+	hash := certThumbprint(certPEM)
+	if hash == "" {
+		return false
 	}
-	if err == nil {
-		return containsReqTap(string(output))
-	}
-	return false
-}
 
-func containsReqTap(s string) bool {
-	return len(s) > 0 && (containsStr(s, "ReqTap") || containsStr(s, "Reqtab"))
-}
-
-func containsStr(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
+	// 同时检查 LocalMachine 和 CurrentUser 两个 Root 存储。
+	for _, args := range [][]string{
+		{"-store", "Root"},
+		{"-user", "-store", "Root"},
+	} {
+		cmd := exec.Command("certutil", args...)
+		if output, err := cmd.CombinedOutput(); err == nil {
+			if containsHash(string(output), hash) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// certThumbprint 计算证书的 SHA1 指纹（与 certutil 显示格式一致，无空格大写十六进制）。
+func certThumbprint(certPEM []byte) string {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return ""
+	}
+	sum := sha1.Sum(block.Bytes)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+// containsHash 忽略空格和大小写，检查 certutil 输出中是否包含指定指纹。
+func containsHash(output, hash string) bool {
+	normalized := strings.ToUpper(strings.ReplaceAll(output, " ", ""))
+	return strings.Contains(normalized, hash)
 }

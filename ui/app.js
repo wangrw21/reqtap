@@ -7,6 +7,7 @@ let selectedId = null;
 let wsConn = null;
 let isPaused = false;
 let currentTab = 'traffic';
+let logEnabled = false;
 
 // DOM elements
 const trafficList = document.getElementById('trafficList');
@@ -23,6 +24,11 @@ const searchHelpPopup = document.getElementById('searchHelp');
 const rulesList = document.getElementById('rulesList');
 const addRuleBtn = document.getElementById('addRuleBtn');
 const saveRulesBtn = document.getElementById('saveRulesBtn');
+const logToggleBtn = document.getElementById('logToggleBtn');
+const saveLogBtn = document.getElementById('saveLogBtn');
+const logPatterns = document.getElementById('logPatterns');
+const logFilePath = document.getElementById('logFilePath');
+const logStatusText = document.getElementById('logStatusText');
 
 addRuleBtn.addEventListener('click', () => openRuleModal(null));
 const ruleModal = document.getElementById('ruleModal');
@@ -44,6 +50,8 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
             loadTraffic();
         } else if (currentTab === 'rules') {
             loadRules();
+        } else if (currentTab === 'settings') {
+            loadLogging();
         }
     });
 });
@@ -130,6 +138,76 @@ async function loadRules() {
     }
 }
 
+// ---- 日志白名单 ----
+
+async function loadLogging() {
+    try {
+        const res = await fetch(`${API_BASE}/api/logging`);
+        const data = await res.json();
+        logEnabled = !!data.enabled;
+        if (logPatterns) logPatterns.value = (data.patterns || []).join('\n');
+        if (logFilePath) logFilePath.textContent = data.log_file || 'logs/app.log';
+        updateLogButton();
+    } catch (e) {
+        console.error('Load logging:', e);
+    }
+}
+
+async function saveLogging() {
+    try {
+        const patterns = (logPatterns.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+        const res = await fetch(`${API_BASE}/api/logging`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ patterns })
+        });
+        const data = await res.json();
+        logEnabled = !!data.enabled;
+        if (logFilePath) logFilePath.textContent = data.log_file || 'logs/app.log';
+        updateLogButton();
+        showToast('日志配置已保存');
+    } catch (e) {
+        console.error('Save logging:', e);
+        showToast('保存失败');
+    }
+}
+
+function updateLogButton() {
+    if (logToggleBtn) {
+        if (logEnabled) {
+            logToggleBtn.textContent = '暂停日志';
+            logToggleBtn.classList.add('btn-success');
+        } else {
+            logToggleBtn.textContent = '启用日志';
+            logToggleBtn.classList.remove('btn-success');
+        }
+    }
+    if (logStatusText) {
+        logStatusText.textContent = logEnabled ? '已启用' : '已暂停';
+        logStatusText.style.color = logEnabled ? 'var(--success)' : 'var(--danger)';
+    }
+}
+
+logToggleBtn.addEventListener('click', async () => {
+    const target = !logEnabled;
+    try {
+        const res = await fetch(`${API_BASE}/api/logging`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: target })
+        });
+        const data = await res.json();
+        logEnabled = !!data.enabled;
+        updateLogButton();
+        showToast(logEnabled ? '日志已启用' : '日志已暂停');
+    } catch (e) {
+        console.error('Toggle logging:', e);
+        showToast('操作失败');
+    }
+});
+
+saveLogBtn.addEventListener('click', saveLogging);
+
 // Render traffic list
 function renderTrafficList() {
     const tokens = parseSearchTokens(searchInput.value);
@@ -193,7 +271,7 @@ function showTrafficDetail(id) {
         <div class="detail-header">
             <div class="detail-title">
                 <span class="method method-${item.method}">${item.method}</span>
-                <span class="status-code ${getStatusClass(item.status_code)}">${item.status_code ?? '—'}</span>
+                <span class="status-code ${getStatusClass(item.status_code)}">${item.status_code ?? '—'}${item.status_code ? ' ' + httpStatusText(item.status_code) : ''}</span>
                 ${item.blocked ? '<span class="tag tag-blocked">阻断</span>' : ''}
                 ${item.mocked ? '<span class="tag tag-mocked">Mock</span>' : ''}
                 ${item.hooked && !item.blocked && !item.mocked ? '<span class="tag tag-hooked">已拦截</span>' : ''}
@@ -219,7 +297,7 @@ function showTrafficDetail(id) {
             </div>
             <div class="detail-row">
                 <span class="detail-label">Status</span>
-                <span class="detail-value">${item.status_code ?? '—'}</span>
+                <span class="detail-value">${item.status_code ?? '—'}${item.status_code ? ' ' + httpStatusText(item.status_code) : ''}</span>
             </div>
             <div class="detail-row">
                 <span class="detail-label">Duration</span>
@@ -248,11 +326,19 @@ function showTrafficDetail(id) {
         html += '</div>';
     }
 
-    if (item.resp_body) {
+    if (item.resp_body_base64) {
+        html += renderMediaBody('Response Body', item.resp_body_base64, item.resp_headers);
+    } else if (item.resp_body) {
         html += `<div class="detail-section"><h4>Response Body</h4><div class="detail-body">${tryFormatJson(item.resp_body)}</div></div>`;
+    } else if (item.status_code) {
+        const emptyHint = item.status_code === 304 ? '304 Not Modified'
+            : item.status_code === 204 ? '204 No Content'
+            : `状态码 ${item.status_code}`;
+        html += `<div class="detail-section"><h4>Response Body</h4><div class="detail-body detail-body-empty">（空响应体 · ${escapeHtml(emptyHint)}，无内容可显示）</div></div>`;
     }
 
     trafficDetail.innerHTML = html;
+    bindMediaPreview();
 }
 
 // Render rules list
@@ -741,6 +827,19 @@ function getStatusClass(code) {
     return '';
 }
 
+function httpStatusText(code) {
+    const map = {
+        200: 'OK', 201: 'Created', 202: 'Accepted', 204: 'No Content',
+        301: 'Moved Permanently', 302: 'Found', 304: 'Not Modified',
+        307: 'Temporary Redirect', 308: 'Permanent Redirect',
+        400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden',
+        404: 'Not Found', 405: 'Method Not Allowed', 408: 'Request Timeout',
+        429: 'Too Many Requests', 500: 'Internal Server Error',
+        502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout'
+    };
+    return map[code] || '';
+}
+
 function truncateUrl(url) {
     try {
         const u = new URL(url);
@@ -836,7 +935,10 @@ function trafficEntryToText(e) {
         for (const [k, v] of Object.entries(e.resp_headers)) L.push(`${k}: ${v}`);
         L.push('');
     }
-    if (e.resp_body) {
+    if (e.resp_body_base64) {
+        L.push('## Response Body');
+        L.push(`[媒体内容，base64 长度 ${e.resp_body_base64.length} 字符]`);
+    } else if (e.resp_body) {
         L.push('## Response Body');
         L.push(e.resp_body);
     }
@@ -857,6 +959,68 @@ function showToast(msg) {
     toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
 }
 
+function getHeaderValue(headers, name) {
+    if (!headers) return '';
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower) return v;
+    }
+    return '';
+}
+
+function mimeOfContentType(ct) {
+    if (!ct) return '';
+    return ct.split(';')[0].trim().toLowerCase();
+}
+
+// 媒体类型（image/audio/video）响应体：以 base64 data URI 方式渲染为可预览的媒体。
+function renderMediaBody(title, base64, headers) {
+    const ct = getHeaderValue(headers, 'Content-Type') || 'application/octet-stream';
+    const mime = mimeOfContentType(ct) || 'application/octet-stream';
+    const dataUri = `data:${mime};base64,${base64}`;
+
+    let inner = '';
+    if (mime.startsWith('image/')) {
+        inner = `<div class="media-image-box">
+            <img class="media-preview media-image" src="${dataUri}" alt="${escapeHtml(title)}">
+            <div class="media-dim"></div>
+        </div>`;
+    } else if (mime.startsWith('audio/')) {
+        inner = `<audio class="media-preview media-audio" controls preload="metadata" src="${dataUri}"></audio>`;
+    } else if (mime.startsWith('video/')) {
+        inner = `<video class="media-preview media-video" controls preload="metadata" src="${dataUri}"></video>`;
+    } else {
+        inner = `<a class="media-download" href="${dataUri}" download>⬇ 下载媒体文件</a>`;
+    }
+
+    const approxBytes = Math.floor(base64.length * 3 / 4);
+    const meta = `<div class="media-meta">${escapeHtml(ct)} · 约 ${approxBytes} 字节 · <a href="${dataUri}" download>下载</a> · <a href="${dataUri}" target="_blank" rel="noopener">新窗口打开</a></div>`;
+
+    return `<div class="detail-section"><h4>${escapeHtml(title)}</h4>${inner}${meta}</div>`;
+}
+
+// 图片加载完成后显示真实像素尺寸；1×1 透明图给出明确提示。
+function bindMediaPreview() {
+    trafficDetail.querySelectorAll('.media-image').forEach(img => {
+        const dimEl = img.parentElement ? img.parentElement.querySelector('.media-dim') : null;
+        const update = () => {
+            const w = img.naturalWidth || 0;
+            const h = img.naturalHeight || 0;
+            if (!dimEl) return;
+            if (w && h) {
+                const hint = (w === 1 && h === 1) ? '（1×1 透明/追踪像素，故肉眼不可见）' : '';
+                dimEl.textContent = `尺寸：${w} × ${h} px${hint}`;
+            }
+        };
+        if (img.complete && img.naturalWidth) {
+            update();
+        } else {
+            img.addEventListener('load', update);
+            img.addEventListener('error', () => { if (dimEl) dimEl.textContent = '图片加载失败'; });
+        }
+    });
+}
+
 function tryFormatJson(text) {
     try {
         const obj = JSON.parse(text);
@@ -868,6 +1032,7 @@ function tryFormatJson(text) {
 
 // Init
 loadTraffic();
+loadLogging();
 // 实时推送默认不启用，需手动点“实时推送”可视化开启。
 document.getElementById('statusDot').className = 'status-dot offline';
 document.getElementById('statusText').textContent = '推送已关闭';

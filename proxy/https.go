@@ -4,13 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"time"
 
 	"reqtap/config"
+	"reqtap/logx"
 	"reqtap/store"
 )
 
@@ -23,7 +24,7 @@ func (p *Proxy) handleHTTPS(w http.ResponseWriter, r *http.Request) {
 
 	clientConn, _, err := hijacker.Hijack()
 	if err != nil {
-		log.Printf("[HTTPS] hijack: %v", err)
+		logx.Errorf("HTTPS", "hijack: %v", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -31,14 +32,14 @@ func (p *Proxy) handleHTTPS(w http.ResponseWriter, r *http.Request) {
 
 	_, err = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 	if err != nil {
-		log.Printf("[HTTPS] write 200: %v", err)
+		logx.Warnf("HTTPS", "write 200: %v", err)
 		return
 	}
 
 	// 预先为 CONNECT 的目标域名生成证书
 	cert, err := p.certCache.Get(r.Host)
 	if err != nil {
-		log.Printf("[HTTPS] get cert for %s: %v", r.Host, err)
+		logx.Errorf("HTTPS", "get cert for %s: %v", r.Host, err)
 		return
 	}
 
@@ -63,14 +64,17 @@ func (p *Proxy) handleHTTPS(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := tlsConn.Handshake(); err != nil {
 		// 详细记录 TLS 握手失败原因，帮助诊断 Windows 11 证书问题
-		log.Printf("[TLS] handshake FAILED for %s: %v", r.Host, err)
-		log.Printf("[TLS] 诊断: 目标=%s, 证书CN=%s",
-			r.Host, cert.Leaf.Subject.CommonName)
-		if cert.Leaf != nil && len(cert.Leaf.DNSNames) > 0 {
-			log.Printf("[TLS] 诊断: SAN DNSNames=%v", cert.Leaf.DNSNames)
+		logx.Warnf("TLS", "handshake FAILED for %s: %v", r.Host, err)
+		if cert != nil && len(cert.Certificate) > 0 {
+			if leaf, parseErr := x509.ParseCertificate(cert.Certificate[0]); parseErr == nil {
+				logx.Debugf("TLS", "诊断: 目标=%s, 证书CN=%s", r.Host, leaf.Subject.CommonName)
+				if len(leaf.DNSNames) > 0 {
+					logx.Debugf("TLS", "诊断: SAN DNSNames=%v", leaf.DNSNames)
+				}
+			}
 		}
-		log.Printf("[TLS] 提示: 若客户端报证书错误，请确保已安装 CA 证书到受信任根")
-		log.Printf("[TLS] 提示: CA 路径: %s", p.ca.CertPath())
+		logx.Warnf("TLS", "提示: 若客户端报证书错误，请确保已安装 CA 证书到受信任根")
+		logx.Warnf("TLS", "提示: CA 路径: %s", p.ca.CertPath())
 		return
 	}
 	tlsConn.SetDeadline(time.Time{})
@@ -84,7 +88,7 @@ func (p *Proxy) handleHTTPS(w http.ResponseWriter, r *http.Request) {
 		req, err := http.ReadRequest(bufReader)
 		if err != nil {
 			if err != io.EOF {
-				log.Printf("[HTTPS] read request: %v", err)
+				logx.Warnf("HTTPS", "read request: %v", err)
 			}
 			return
 		}
@@ -131,7 +135,7 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 		entry.RespBody = string(body)
 		mockResp.Body = io.NopCloser(bytes.NewReader(body))
 		entry.Duration = time.Since(startTime).Milliseconds()
-		p.traffic.Add(entry)
+		p.record(entry)
 		writeMockResponseToTLS(tlsConn, mockResp)
 		return
 	}
@@ -149,8 +153,8 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 
 	resp, err := p.upstreamTransport.RoundTrip(outReq)
 	if err != nil {
-		log.Printf("[HTTPS] forward %s: %v", req.URL.String(), err)
-		p.traffic.Add(entry)
+		logx.Warnf("HTTPS", "forward %s: %v", req.URL.String(), err)
+		p.record(entry)
 		return
 	}
 	defer resp.Body.Close()
@@ -161,7 +165,7 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 	entry.RespHeaders = headersToMap(resp.Header)
 	rawBody, _ := readBodyWithLimit(resp.Body, config.HookBodyLimit)
 	body := decodeBodyForStorage(resp, rawBody)
-	entry.RespBody = string(body)
+	setResponseBody(entry, resp.Header.Get("Content-Type"), body)
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
 	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
@@ -170,7 +174,7 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 		entry.Hooked = true
 	}
 
-	p.traffic.Add(entry)
+	p.record(entry)
 	writeResponseToTLS(tlsConn, resp)
 }
 

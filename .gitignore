@@ -1,8 +1,10 @@
 # Binary
 ReqTap.exe
+reqtap
 
 # Runtime data
 data/
+logs/
 
 # IDE
 .idea/
