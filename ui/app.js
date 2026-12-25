@@ -29,6 +29,8 @@ const saveLogBtn = document.getElementById('saveLogBtn');
 const logPatterns = document.getElementById('logPatterns');
 const logFilePath = document.getElementById('logFilePath');
 const logStatusText = document.getElementById('logStatusText');
+const bodyLimitMB = document.getElementById('bodyLimitMB');
+const saveBodyLimitBtn = document.getElementById('saveBodyLimitBtn');
 
 addRuleBtn.addEventListener('click', () => openRuleModal(null));
 const ruleModal = document.getElementById('ruleModal');
@@ -52,6 +54,7 @@ document.querySelectorAll('.nav-btn').forEach(btn => {
             loadRules();
         } else if (currentTab === 'settings') {
             loadLogging();
+            loadBodyLimit();
         }
     });
 });
@@ -140,6 +143,39 @@ async function loadRules() {
 
 // ---- 日志白名单 ----
 
+async function loadBodyLimit() {
+    try {
+        const res = await fetch(`${API_BASE}/api/settings`);
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        if (bodyLimitMB) bodyLimitMB.value = data.body_limit_mb;
+    } catch (e) {
+        console.error('Load body settings:', e);
+    }
+}
+
+async function saveBodyLimit() {
+    try {
+        const limit = Number(bodyLimitMB.value);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 256) {
+            showToast('正文上限需为 1–256 MB 的整数');
+            return;
+        }
+        const res = await fetch(`${API_BASE}/api/settings`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ body_limit_mb: limit })
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        bodyLimitMB.value = data.body_limit_mb;
+        showToast('正文设置已保存');
+    } catch (e) {
+        console.error('Save body settings:', e);
+        showToast('保存失败');
+    }
+}
+
 async function loadLogging() {
     try {
         const res = await fetch(`${API_BASE}/api/logging`);
@@ -207,6 +243,7 @@ logToggleBtn.addEventListener('click', async () => {
 });
 
 saveLogBtn.addEventListener('click', saveLogging);
+saveBodyLimitBtn.addEventListener('click', saveBodyLimit);
 
 // Render traffic list
 function renderTrafficList() {

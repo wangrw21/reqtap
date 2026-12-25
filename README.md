@@ -306,6 +306,7 @@ UI 上不需要在「执行动作」下拉里选「转发副本」—— 它在�
 | GET    | `/api/ca/download`   | 下载 CA 证书 (`reqtap-ca.crt`) |
 | GET    | `/api/ca/crl`        | 获取 CA 签名的吊销列表 |
 | GET    | `/api/status`        | 服务状态 |
+| GET/PUT | `/api/settings`     | 查询 / 保存正文处理上限（MB） |
 | WS     | `/api/ws`            | 流量实时推送 WebSocket |
 
 ### 副本请求头约定
@@ -416,7 +417,7 @@ forward 副本中由 ReqTap 自动注入的头：
 | `APIAddr`   | `127.0.0.1:9091` | Web UI + HTTP API 端口 |
 | `CRLURL` | `http://127.0.0.1:9091/api/ca/crl` | CRL 地址，可用环境变量 `REQTAP_CRL_URL` 覆盖 |
 | `MaxBodySize` | 10 MB | 单次 body 读取上限 |
-| `HookBodyLimit` | 5 MB | 超过此大小的 body 不经过 Hook 引擎，直接流式转发 |
+| 正文处理上限 | 5 MB（可在 UI 设置为 1–256 MB） | 超过上限的请求/响应正文跳过 Hook 处理；响应仍完整流式转发 |
 | `MaxTrafficEntries` | 1000 | 流量列表最多保留条数 |
 | `TrafficPushInterval` | 100 ms | WebSocket 批量推送间隔 |
 
@@ -474,7 +475,7 @@ reqtap/
 |---|---|
 | HTTP/2 over TLS | 转发端支持（`ForceAttemptHTTP2: true`），但 MITM 与代理客户端协议仅 HTTP/1.1 |
 | 嗅探式 upstream 流量（如 SOCKS5） | 仅支持 HTTP/HTTPS，不支持 SOCKS5/SS 等其它代理协议 |
-| 大于 5 MB 的 body | 跳过 Hook 引擎，直接流式转发，不可改写 |
+| 超过正文处理上限的 body | 跳过 Hook 引擎；请求/响应仍完整转发，不可改写或完整记录 |
 | HTTPS 上游使用客户端证书认证 | 暂未支持客户端证书配置 |
 
 ---

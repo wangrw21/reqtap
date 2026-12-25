@@ -2,12 +2,12 @@ package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httputil"
 	"time"
 
 	"reqtap/config"
@@ -113,15 +113,12 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 		ReqHeaders: headersToMap(req.Header),
 	}
 
-	if req.Body != nil {
-		body, err := readBodyWithLimit(req.Body, config.HookBodyLimit)
-		if err == nil {
-			entry.ReqBody = string(body)
-			req.Body = io.NopCloser(bytes.NewReader(body))
-		}
+	processHooks := p.captureRequestBody(req, entry)
+	var mockResp *http.Response
+	var shortCircuit, matched bool
+	if processHooks {
+		mockResp, shortCircuit, matched = p.engine.ProcessRequest(req)
 	}
-
-	mockResp, shortCircuit, matched := p.engine.ProcessRequest(req)
 	if matched {
 		entry.Hooked = true
 	}
@@ -131,9 +128,12 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 		entry.Hooked = true
 		entry.StatusCode = mockResp.StatusCode
 		entry.RespHeaders = headersToMap(mockResp.Header)
-		body, _ := readBodyWithLimit(mockResp.Body, config.HookBodyLimit)
+		body, _, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
+		if err != nil {
+			logx.Warnf("HTTPS", "capture mock response body: %v", err)
+		}
 		entry.RespBody = string(body)
-		mockResp.Body = io.NopCloser(bytes.NewReader(body))
+		mockResp.Body = io.NopCloser(replay)
 		entry.Duration = time.Since(startTime).Milliseconds()
 		p.record(entry)
 		writeMockResponseToTLS(tlsConn, mockResp)
@@ -159,23 +159,16 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 	}
 	defer resp.Body.Close()
 
-	p.engine.ProcessResponse(resp, req)
-
-	entry.StatusCode = resp.StatusCode
-	entry.RespHeaders = headersToMap(resp.Header)
-	rawBody, _ := readBodyWithLimit(resp.Body, config.HookBodyLimit)
-	body := decodeBodyForStorage(resp, rawBody)
-	setResponseBody(entry, resp.Header.Get("Content-Type"), body)
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	p.captureResponse(resp, req, entry)
 	entry.Duration = time.Since(startTime).Milliseconds()
 	if req.URL.Host != originHost {
 		entry.Hooked = true
 	}
 
 	p.record(entry)
-	writeResponseToTLS(tlsConn, resp)
+	if err := writeResponseToTLS(tlsConn, resp); err != nil {
+		logx.Warnf("HTTPS", "write response %s: %v", req.URL.String(), err)
+	}
 }
 
 func writeMockResponseToTLS(tlsConn *tls.Conn, resp *http.Response) {
@@ -199,26 +192,65 @@ func writeMockResponseToTLS(tlsConn *tls.Conn, resp *http.Response) {
 	}
 }
 
-func writeResponseToTLS(tlsConn *tls.Conn, resp *http.Response) {
-	defer resp.Body.Close()
+func writeResponseToTLS(w io.Writer, resp *http.Response) error {
+	if resp.Body != nil {
+		defer resp.Body.Close()
+	}
 
-	body, _ := io.ReadAll(resp.Body)
+	statusText := http.StatusText(resp.StatusCode)
+	if statusText == "" {
+		statusText = "Unknown"
+	}
+	if _, err := fmt.Fprintf(w, "HTTP/1.1 %d %s\r\n", resp.StatusCode, statusText); err != nil {
+		return err
+	}
 
-	_, _ = fmt.Fprintf(tlsConn, "HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
-
-	// 透明透传：保留 Content-Encoding，body 是什么字节就发什么字节，
-	// 浏览器会按响应头自行解压。此前误删 Content-Encoding 但 body 仍为压缩字节 → 页面乱码。
 	for k, vs := range resp.Header {
-		// Content-Length 由我们重新计算并写下，避免上游返回的长度与实际读到的不一致。
-		if k == "Content-Length" {
+		if http.CanonicalHeaderKey(k) == "Content-Length" ||
+			http.CanonicalHeaderKey(k) == "Transfer-Encoding" ||
+			http.CanonicalHeaderKey(k) == "Trailer" {
 			continue
 		}
 		for _, v := range vs {
-			_, _ = fmt.Fprintf(tlsConn, "%s: %s\r\n", k, v)
+			if _, err := fmt.Fprintf(w, "%s: %s\r\n", k, v); err != nil {
+				return err
+			}
 		}
 	}
 
-	_, _ = fmt.Fprintf(tlsConn, "Content-Length: %d\r\n", len(body))
-	_, _ = tlsConn.Write([]byte("\r\n"))
-	tlsConn.Write(body)
+	hasBody := resp.Body != nil && resp.Body != http.NoBody
+	chunked := resp.ContentLength < 0 && hasBody
+	if resp.ContentLength >= 0 {
+		if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n", resp.ContentLength); err != nil {
+			return err
+		}
+	} else if chunked {
+		if _, err := io.WriteString(w, "Transfer-Encoding: chunked\r\n"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := io.WriteString(w, "Content-Length: 0\r\n"); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(w, "\r\n"); err != nil {
+		return err
+	}
+	if !hasBody {
+		return nil
+	}
+	if chunked {
+		chunkWriter := httputil.NewChunkedWriter(w)
+		if _, err := io.Copy(chunkWriter, resp.Body); err != nil {
+			chunkWriter.Close()
+			return err
+		}
+		if err := chunkWriter.Close(); err != nil {
+			return err
+		}
+		_, err := io.WriteString(w, "\r\n")
+		return err
+	}
+	_, err := io.Copy(w, resp.Body)
+	return err
 }
