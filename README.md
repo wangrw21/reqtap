@@ -84,6 +84,8 @@ Web UI 设置页 → 下载 CA 证书 → 双击 → 安装到「本地计算机
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 ```
 
+> Windows 客户端若报 Schannel `0x80092012`（无法检查证书吊销状态），仅重复导入 CA 无法解决；`curl --ssl-no-revoke` 只能用于诊断，不建议作为长期绕过方式。
+
 ### 4. 用浏览器正常上网
 
 流量流入 ReqTap → 在 Web UI 的「流量」标签实时查看（默认不开启实时推送，请点击工具栏「实时推送」按需开启）。
