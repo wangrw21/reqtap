@@ -16,19 +16,25 @@ type TrafficEntry struct {
 	StatusCode  int               `json:"status_code"`
 	RespHeaders map[string]string `json:"resp_headers"`
 	RespBody    string            `json:"resp_body"`
-	// RespBodyBase64 当响应体为媒体类型（image/audio/video）时，存 base64 编码，
-	// 供前端以媒体格式预览，避免二进制字节转字符串后显示为乱码。
+	// RespBodyBase64 当响应体为媒体或二进制内容时，存 base64 编码，
+	// 避免二进制字节转字符串后显示为乱码。
 	RespBodyBase64 string `json:"resp_body_base64,omitempty"`
+	// RespBodyBinary 标记 RespBodyBase64 为二进制内容（非文本/非媒体预览）。
+	RespBodyBinary bool `json:"resp_body_binary,omitempty"`
+	// RespBodyIncomplete 标记响应体因超过正文上限而未被完整采集。
+	RespBodyIncomplete bool `json:"resp_body_incomplete,omitempty"`
+	// RespBodyNotice 说明响应体为何无法以文本完整显示。
+	RespBodyNotice string `json:"resp_body_notice,omitempty"`
 	Duration       int64  `json:"duration"`
-	Hooked      bool              `json:"hooked"`
-	Blocked     bool              `json:"blocked"`
-	Mocked      bool              `json:"mocked"`
+	Hooked         bool   `json:"hooked"`
+	Blocked        bool   `json:"blocked"`
+	Mocked         bool   `json:"mocked"`
 }
 
 type TrafficStore struct {
-	mu       sync.RWMutex
-	entries  []*TrafficEntry
-	maxSize  int
+	mu        sync.RWMutex
+	entries   []*TrafficEntry
+	maxSize   int
 	listeners []chan *TrafficEntry
 }
 
@@ -37,8 +43,8 @@ func NewTrafficStore(maxSize int) *TrafficStore {
 		maxSize = 1000
 	}
 	return &TrafficStore{
-		entries:  make([]*TrafficEntry, 0, maxSize),
-		maxSize:  maxSize,
+		entries:   make([]*TrafficEntry, 0, maxSize),
+		maxSize:   maxSize,
 		listeners: make([]chan *TrafficEntry, 0),
 	}
 }

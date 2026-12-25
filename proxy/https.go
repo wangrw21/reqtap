@@ -128,11 +128,11 @@ func (p *Proxy) handleHTTPSRequest(tlsConn *tls.Conn, req *http.Request, originH
 		entry.Hooked = true
 		entry.StatusCode = mockResp.StatusCode
 		entry.RespHeaders = headersToMap(mockResp.Header)
-		body, _, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
+		body, complete, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
 		if err != nil {
 			logx.Warnf("HTTPS", "capture mock response body: %v", err)
 		}
-		entry.RespBody = string(body)
+		setResponseBody(entry, mockResp.Header.Get("Content-Type"), body, complete && err == nil, "")
 		mockResp.Body = io.NopCloser(replay)
 		entry.Duration = time.Since(startTime).Milliseconds()
 		p.record(entry)

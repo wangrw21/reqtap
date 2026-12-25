@@ -2,13 +2,16 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,11 +157,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		entry.Hooked = true
 		entry.StatusCode = mockResp.StatusCode
 		entry.RespHeaders = headersToMap(mockResp.Header)
-		body, _, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
+		body, complete, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
 		if err != nil {
 			logx.Warnf("Proxy", "capture mock response body: %v", err)
 		}
-		entry.RespBody = string(body)
+		setResponseBody(entry, mockResp.Header.Get("Content-Type"), body, complete && err == nil, "")
 		mockResp.Body = io.NopCloser(replay)
 		entry.Duration = time.Since(startTime).Milliseconds()
 		p.record(entry)
@@ -250,24 +253,29 @@ func (p *Proxy) captureResponse(resp *http.Response, req *http.Request, entry *s
 		}
 	}
 
+	undecodedEncoding := ""
 	if complete {
 		p.engine.ProcessResponse(resp, req)
-		captured, complete, replay, err := captureBody(resp.Body, limit)
+		var replay io.Reader
+		var err error
+		captured, complete, replay, err = captureBody(resp.Body, limit)
 		resp.Body = io.NopCloser(replay)
 		if err != nil {
 			logx.Warnf("Proxy", "capture processed response body: %v", err)
 		}
 		if complete {
-			captured = decodeBodyForStorage(resp, captured)
-			resp.Body = io.NopCloser(bytes.NewReader(captured))
-			resp.ContentLength = int64(len(captured))
-			resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(captured)))
+			captured, undecodedEncoding = decodeBodyForStorage(resp, captured)
+			if undecodedEncoding == "" {
+				resp.Body = io.NopCloser(bytes.NewReader(captured))
+				resp.ContentLength = int64(len(captured))
+				resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(captured)))
+			}
 		}
 	}
 
 	entry.StatusCode = resp.StatusCode
 	entry.RespHeaders = headersToMap(resp.Header)
-	setResponseBody(entry, resp.Header.Get("Content-Type"), captured)
+	setResponseBody(entry, resp.Header.Get("Content-Type"), captured, complete, undecodedEncoding)
 }
 
 func captureBody(body io.Reader, limit int64) ([]byte, bool, io.Reader, error) {
@@ -287,26 +295,56 @@ func captureBody(body io.Reader, limit int64) ([]byte, bool, io.Reader, error) {
 }
 
 // decodeBodyForStorage 将响应体解压成明文，供流量记录 / 转发使用。
-// 已强制上游 Accept-Encoding: gzip，因此一般只处理 gzip；对其他编码（防御）保持原样返回。
-func decodeBodyForStorage(resp *http.Response, body []byte) []byte {
-	enc := resp.Header.Get("Content-Encoding")
-	switch enc {
-	case "gzip":
-		gz, err := gzip.NewReader(bytes.NewReader(body))
-		if err == nil {
-			if decoded, err := io.ReadAll(io.LimitReader(gz, config.BodyLimitBytes()+1)); err == nil &&
-				int64(len(decoded)) <= config.BodyLimitBytes() {
-				gz.Close()
-				resp.Header.Del("Content-Encoding")
-				return decoded
-			}
-			gz.Close()
-		}
-		return body
-	default:
-		// identity / 未知编码：原样返回
-		return body
+// 已强制上游 Accept-Encoding: gzip，因此一般只处理 gzip；对 deflate 做防御性支持。
+// 返回 (内容, 无法解码的编码)：第二项非空表示解压失败或解压后超过正文上限，
+// 此时返回原始压缩字节，调用方应将其按二进制保存而不是按文本显示。
+func decodeBodyForStorage(resp *http.Response, body []byte) ([]byte, string) {
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" || len(body) == 0 {
+		return body, ""
 	}
+
+	limit := config.BodyLimitBytes()
+	var decoded []byte
+	var err error
+	switch enc {
+	case "gzip", "x-gzip":
+		var gz *gzip.Reader
+		gz, err = gzip.NewReader(bytes.NewReader(body))
+		if err == nil {
+			decoded, err = io.ReadAll(io.LimitReader(gz, limit+1))
+			closeErr := gz.Close()
+			if err == nil {
+				err = closeErr
+			}
+		}
+	case "deflate":
+		// HTTP deflate 通常是 zlib 封装，也兼容裸 deflate。
+		decoded, err = readLimitedDecoder(body, limit, func(r io.Reader) (io.ReadCloser, error) {
+			return zlib.NewReader(r)
+		})
+		if err != nil {
+			decoded, err = readLimitedDecoder(body, limit, func(r io.Reader) (io.ReadCloser, error) {
+				return flate.NewReader(r), nil
+			})
+		}
+	default:
+		return body, enc
+	}
+	if err != nil || int64(len(decoded)) > limit {
+		return body, enc
+	}
+	resp.Header.Del("Content-Encoding")
+	return decoded, ""
+}
+
+func readLimitedDecoder(body []byte, limit int64, open func(io.Reader) (io.ReadCloser, error)) ([]byte, error) {
+	rc, err := open(bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(io.LimitReader(rc, limit+1))
 }
 
 func writeMockResponse(w http.ResponseWriter, resp *http.Response) {

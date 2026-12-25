@@ -364,9 +364,17 @@ function showTrafficDetail(id) {
     }
 
     if (item.resp_body_base64) {
-        html += renderMediaBody('Response Body', item.resp_body_base64, item.resp_headers, item.id);
+        if (item.resp_body_binary) {
+            html += renderBinaryBody('Response Body', item.resp_body_base64, item.resp_headers, item.id, item.resp_body_notice);
+        } else {
+            html += renderMediaBody('Response Body', item.resp_body_base64, item.resp_headers, item.id);
+        }
     } else if (item.resp_body) {
-        html += `<div class="detail-section"><h4>Response Body <button class="copy-section-btn" onclick="copyRespBody('${item.id}')">复制</button></h4><div class="detail-body">${tryFormatJson(item.resp_body)}</div></div>`;
+        const notice = item.resp_body_notice ? renderBodyNotice(item.resp_body_notice) : '';
+        html += `<div class="detail-section"><h4>Response Body <button class="copy-section-btn" onclick="copyRespBody('${item.id}')">复制</button></h4>${notice}<div class="detail-body">${tryFormatJson(item.resp_body)}</div></div>`;
+    } else if (item.resp_body_notice || item.resp_body_incomplete) {
+        const notice = item.resp_body_notice || '响应体未完整采集，无法显示内容。';
+        html += `<div class="detail-section"><h4>Response Body</h4>${renderBodyNotice(notice)}</div>`;
     } else if (item.status_code) {
         const emptyHint = item.status_code === 304 ? '304 Not Modified'
             : item.status_code === 204 ? '204 No Content'
@@ -986,10 +994,16 @@ function trafficEntryToText(e) {
     }
     if (e.resp_body_base64) {
         L.push('## Response Body');
-        L.push(`[媒体内容，base64 长度 ${e.resp_body_base64.length} 字符]`);
+        if (e.resp_body_notice) L.push(e.resp_body_notice);
+        const kind = e.resp_body_binary ? '二进制内容' : '媒体内容';
+        L.push(`[${kind}，base64 长度 ${e.resp_body_base64.length} 字符]`);
     } else if (e.resp_body) {
         L.push('## Response Body');
+        if (e.resp_body_notice) L.push(e.resp_body_notice);
         L.push(e.resp_body);
+    } else if (e.resp_body_notice) {
+        L.push('## Response Body');
+        L.push(e.resp_body_notice);
     }
     return L.join('\n');
 }
@@ -1027,26 +1041,58 @@ function renderMediaBody(title, base64, headers, id) {
     const ct = getHeaderValue(headers, 'Content-Type') || 'application/octet-stream';
     const mime = mimeOfContentType(ct) || 'application/octet-stream';
     const dataUri = `data:${mime};base64,${base64}`;
+    const rawUrl = id ? trafficResponseBodyUrl(id) : dataUri;
+    const downloadUrl = id ? trafficResponseBodyUrl(id, true) : dataUri;
 
     let inner = '';
     if (mime.startsWith('image/')) {
         inner = `<div class="media-image-box">
-            <img class="media-preview media-image" src="${dataUri}" alt="${escapeHtml(title)}">
+            <img class="media-preview media-image" src="${rawUrl}" alt="${escapeHtml(title)}">
             <div class="media-dim"></div>
         </div>`;
     } else if (mime.startsWith('audio/')) {
-        inner = `<audio class="media-preview media-audio" controls preload="metadata" src="${dataUri}"></audio>`;
+        inner = `<audio class="media-preview media-audio" controls preload="metadata" src="${rawUrl}"></audio>`;
     } else if (mime.startsWith('video/')) {
-        inner = `<video class="media-preview media-video" controls preload="metadata" src="${dataUri}"></video>`;
+        inner = `<video class="media-preview media-video" controls preload="metadata" src="${rawUrl}"></video>`;
     } else {
-        inner = `<a class="media-download" href="${dataUri}" download>⬇ 下载媒体文件</a>`;
+        inner = `<a class="media-download" href="${downloadUrl}" download>⬇ 下载媒体文件</a>`;
     }
 
     const approxBytes = Math.floor(base64.length * 3 / 4);
-    const meta = `<div class="media-meta">${escapeHtml(ct)} · 约 ${approxBytes} 字节 · <a href="${dataUri}" download>下载</a> · <a href="${dataUri}" target="_blank" rel="noopener">新窗口打开</a></div>`;
+    const meta = `<div class="media-meta">${escapeHtml(ct)} · 约 ${approxBytes} 字节 · <a href="${downloadUrl}" download>下载</a> · <a href="${rawUrl}" target="_blank" rel="noopener">新窗口打开</a></div>`;
     const copyBtn = id ? ` <button class="copy-section-btn" onclick="copyRespBody('${id}')">复制</button>` : '';
 
     return `<div class="detail-section"><h4>${escapeHtml(title)}${copyBtn}</h4>${inner}${meta}</div>`;
+}
+
+function renderBodyNotice(notice) {
+    return `<div class="body-notice">${escapeHtml(notice)}</div>`;
+}
+
+// 非媒体二进制内容：不按文本渲染，提供明确提示与下载入口。
+function trafficResponseBodyUrl(id, download) {
+    const base = `${API_BASE}/api/traffic/${encodeURIComponent(id)}/response-body`;
+    return download ? `${base}?download=1` : base;
+}
+
+function renderBinaryBody(title, base64, headers, id, notice) {
+    const ct = getHeaderValue(headers, 'Content-Type') || 'application/octet-stream';
+    const mime = mimeOfContentType(ct) || 'application/octet-stream';
+    const dataUri = `data:${mime};base64,${base64}`;
+    const rawUrl = id ? trafficResponseBodyUrl(id) : dataUri;
+    const downloadUrl = id ? trafficResponseBodyUrl(id, true) : dataUri;
+    const approxBytes = Math.floor(base64.length * 3 / 4);
+    const copyBtn = id ? ` <button class="copy-section-btn" onclick="copyRespBody('${id}')">复制</button>` : '';
+    return `<div class="detail-section"><h4>${escapeHtml(title)}${copyBtn}</h4>
+        ${notice ? renderBodyNotice(notice) : ''}
+        <div class="binary-box">
+            <div class="binary-meta">二进制内容 · ${escapeHtml(ct)} · 约 ${approxBytes} 字节</div>
+            <div class="binary-actions">
+                <a class="media-download" href="${downloadUrl}" download>⬇ 下载</a>
+                <a class="media-download" href="${rawUrl}" target="_blank" rel="noopener">新窗口打开</a>
+            </div>
+        </div>
+    </div>`;
 }
 
 // 图片加载完成后显示真实像素尺寸；1×1 透明图给出明确提示。
@@ -1079,6 +1125,107 @@ function tryFormatJson(text) {
         return escapeHtml(text);
     }
 }
+
+// ====== 流量列表 / 详情分栏宽度拖动 ======
+const trafficContainer = document.getElementById('trafficContainer');
+const trafficResizer = document.getElementById('trafficResizer');
+const TRAFFIC_SPLIT_KEY = 'reqtap.trafficListRatio';
+const TRAFFIC_SPLIT_DEFAULT = 0.54;
+const TRAFFIC_SPLIT_MIN_LIST = 200;
+const TRAFFIC_SPLIT_MIN_DETAIL = 240;
+
+function clampTrafficListRatio(ratio) {
+    if (!trafficContainer) return TRAFFIC_SPLIT_DEFAULT;
+    const width = trafficContainer.getBoundingClientRect().width;
+    if (!width) return ratio;
+    const minRatio = Math.min(TRAFFIC_SPLIT_MIN_LIST / width, 0.75);
+    const maxRatio = Math.max(minRatio, 1 - TRAFFIC_SPLIT_MIN_DETAIL / width);
+    return Math.min(Math.max(ratio, minRatio), maxRatio);
+}
+
+function applyTrafficListRatio(ratio, persist) {
+    const clamped = clampTrafficListRatio(ratio);
+    if (trafficContainer) {
+        trafficContainer.style.setProperty('--traffic-list-width', (clamped * 100).toFixed(2) + '%');
+    }
+    if (trafficResizer) {
+        trafficResizer.setAttribute('aria-valuenow', String(Math.round(clamped * 100)));
+    }
+    if (persist) {
+        try { localStorage.setItem(TRAFFIC_SPLIT_KEY, clamped.toFixed(4)); } catch (e) {}
+    }
+    return clamped;
+}
+
+function currentTrafficListRatio() {
+    if (!trafficContainer || !trafficList) return TRAFFIC_SPLIT_DEFAULT;
+    const width = trafficContainer.getBoundingClientRect().width;
+    if (!width) return TRAFFIC_SPLIT_DEFAULT;
+    return trafficList.getBoundingClientRect().width / width;
+}
+
+function initTrafficResizer() {
+    if (!trafficContainer || !trafficResizer) return;
+
+    let savedRatio = TRAFFIC_SPLIT_DEFAULT;
+    try {
+        const v = parseFloat(localStorage.getItem(TRAFFIC_SPLIT_KEY));
+        if (Number.isFinite(v) && v >= 0.15 && v <= 0.85) savedRatio = v;
+    } catch (e) {}
+    applyTrafficListRatio(savedRatio, false);
+
+    let dragging = false;
+    const updateFromClientX = (clientX) => {
+        const rect = trafficContainer.getBoundingClientRect();
+        if (!rect.width) return;
+        applyTrafficListRatio((clientX - rect.left) / rect.width, false);
+    };
+
+    trafficResizer.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        dragging = true;
+        trafficResizer.classList.add('dragging');
+        document.body.classList.add('traffic-resizing');
+        if (trafficResizer.setPointerCapture) {
+            try { trafficResizer.setPointerCapture(e.pointerId); } catch (err) {}
+        }
+        updateFromClientX(e.clientX);
+        e.preventDefault();
+    });
+    trafficResizer.addEventListener('pointermove', (e) => {
+        if (dragging) updateFromClientX(e.clientX);
+    });
+    const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        trafficResizer.classList.remove('dragging');
+        document.body.classList.remove('traffic-resizing');
+        if (e && e.pointerId !== undefined && trafficResizer.releasePointerCapture) {
+            try { trafficResizer.releasePointerCapture(e.pointerId); } catch (err) {}
+        }
+        applyTrafficListRatio(currentTrafficListRatio(), true);
+    };
+    trafficResizer.addEventListener('pointerup', endDrag);
+    trafficResizer.addEventListener('pointercancel', endDrag);
+
+    trafficResizer.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        const width = trafficContainer.getBoundingClientRect().width || 1;
+        const stepPx = e.shiftKey ? 48 : 16;
+        const delta = e.key === 'ArrowLeft' ? -stepPx : stepPx;
+        applyTrafficListRatio(currentTrafficListRatio() + delta / width, true);
+    });
+    trafficResizer.addEventListener('dblclick', () => {
+        applyTrafficListRatio(TRAFFIC_SPLIT_DEFAULT, true);
+    });
+
+    window.addEventListener('resize', () => {
+        applyTrafficListRatio(currentTrafficListRatio(), false);
+    });
+}
+
+initTrafficResizer();
 
 // Init
 loadTraffic();

@@ -1,10 +1,14 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"path"
+	"strconv"
 	"strings"
 
 	"reqtap/cert"
@@ -116,13 +120,92 @@ func (s *Server) handleTraffic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTrafficDetail(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, "/api/traffic/")
+	rest := strings.TrimPrefix(r.URL.Path, "/api/traffic/")
+	parts := strings.SplitN(rest, "/", 2)
+	id := parts[0]
 	entry := s.trafficStore.GetByID(id)
 	if entry == nil {
 		http.NotFound(w, r)
 		return
 	}
+	if len(parts) == 2 {
+		if parts[1] == "response-body" {
+			s.handleTrafficResponseBody(w, r, entry)
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
 	jsonResponse(w, entry)
+}
+
+// handleTrafficResponseBody 返回流量记录中响应体的原始字节（非 base64 文本），
+// 供前端预览/下载二进制响应（如 exe、图片、压缩包），保证字节不被改写。
+func (s *Server) handleTrafficResponseBody(w http.ResponseWriter, r *http.Request, entry *store.TrafficEntry) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var data []byte
+	if entry.RespBodyBase64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(entry.RespBodyBase64)
+		if err != nil {
+			http.Error(w, "Invalid response body encoding", http.StatusInternalServerError)
+			return
+		}
+		data = decoded
+	} else if entry.RespBody != "" {
+		data = []byte(entry.RespBody)
+	} else {
+		http.Error(w, "Response body is empty or incomplete", http.StatusNotFound)
+		return
+	}
+
+	ct := headerValue(entry.RespHeaders, "Content-Type")
+	if strings.TrimSpace(ct) == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	// 原始字节可能仍处于压缩编码（无法解码时），不要让浏览器再次尝试解码。
+	w.Header().Del("Content-Encoding")
+	if r.URL.Query().Get("download") == "1" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", responseBodyFilename(entry)))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func headerValue(headers map[string]string, name string) string {
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+func responseBodyFilename(entry *store.TrafficEntry) string {
+	if u, err := url.Parse(entry.URL); err == nil {
+		if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+			return sanitizeFilename(base)
+		}
+	}
+	return "response.bin"
+}
+
+func sanitizeFilename(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, `\`, "_")
+	name = strings.ReplaceAll(name, `"`, "_")
+	name = strings.ReplaceAll(name, "\r", "")
+	name = strings.ReplaceAll(name, "\n", "")
+	if name == "" || name == "." || name == "/" {
+		return "response.bin"
+	}
+	return name
 }
 
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
