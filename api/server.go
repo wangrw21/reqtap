@@ -62,6 +62,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/ca/", s.handleCA)
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/logging", s.handleLogging)
+	mux.HandleFunc("/api/settings", s.handleSettings)
 	mux.HandleFunc("/api/ws", s.handleWebSocket)
 	mux.Handle("/", noCacheHandler(http.FileServer(ui.Assets())))
 
@@ -263,6 +264,32 @@ func (s *Server) handleLogging(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonResponse(w, s.loggingResponse())
 
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		jsonResponse(w, map[string]int64{"body_limit_mb": config.BodyLimitMB()})
+	case http.MethodPut:
+		var body struct {
+			BodyLimitMB *int64 `json:"body_limit_mb"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if body.BodyLimitMB == nil {
+			http.Error(w, "body_limit_mb is required", http.StatusBadRequest)
+			return
+		}
+		if err := config.SetBodyLimitMB(*body.BodyLimitMB); err != nil {
+			writeAPIError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		jsonResponse(w, map[string]int64{"body_limit_mb": config.BodyLimitMB()})
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}

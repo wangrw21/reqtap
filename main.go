@@ -37,6 +37,9 @@ func main() {
 	if err := os.MkdirAll(cfg.LogDir, 0755); err != nil {
 		logx.Fatalf("Main", "create log dir: %v", err)
 	}
+	if err := config.LoadBodyLimit(); err != nil {
+		logx.Warnf("Main", "load settings failed: %v (using default body limit)", err)
+	}
 
 	ca, err := cert.NewCA()
 	if err != nil {

@@ -103,6 +103,15 @@
                     </div>
                 </div>
                 <div class="settings-card">
+                    <h3>流量正文处理</h3>
+                    <p>设置请求/响应正文用于规则处理和流量记录的上限。超过上限的正文跳过规则处理，但仍会完整转发，不会截断下载。范围：1–256 MB。</p>
+                    <div class="form-group" style="max-width:220px">
+                        <label for="bodyLimitMB">正文上限（MB）</label>
+                        <input type="number" id="bodyLimitMB" min="1" max="256" step="1" value="5">
+                    </div>
+                    <button id="saveBodyLimitBtn" class="btn btn-primary">保存正文设置</button>
+                </div>
+                <div class="settings-card">
                     <h3>CA 证书</h3>
                     <p>安装此证书到系统信任链，HTTPS 拦截才能正常工作</p>
                     <a href="/api/ca/download" class="btn btn-primary">下载 CA 证书</a>

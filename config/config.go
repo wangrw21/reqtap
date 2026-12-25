@@ -1,10 +1,14 @@
 package config
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -12,7 +16,9 @@ const (
 	DefaultAPIAddr      = "0.0.0.0:9091"
 	DefaultCRLURL       = "http://127.0.0.1:9091/api/ca/crl"
 	MaxBodySize         = 10 * 1024 * 1024 // 10MB
-	HookBodyLimit       = 5 * 1024 * 1024  // 5MB, larger bodies skip hook
+	DefaultBodyLimitMB  = 5
+	MinBodyLimitMB      = 1
+	MaxBodyLimitMB      = 256
 	MaxTrafficEntries   = 1000
 	TrafficPushInterval = 100 // ms
 )
@@ -30,12 +36,19 @@ type Config struct {
 	LogDir           string
 	LogFile          string
 	LogSettingsFile  string
+	SettingsFile     string
 }
 
 var (
-	instance *Config
-	once     sync.Once
+	instance  *Config
+	once      sync.Once
+	settings  sync.Mutex
+	bodyLimit atomic.Int64
 )
+
+func init() {
+	bodyLimit.Store(DefaultBodyLimitMB)
+}
 
 func Get() *Config {
 	once.Do(func() {
@@ -60,9 +73,90 @@ func Get() *Config {
 			LogDir:           logDir,
 			LogFile:          filepath.Join(logDir, "app.log"),
 			LogSettingsFile:  filepath.Join(dataDir, "logging.json"),
+			SettingsFile:     filepath.Join(dataDir, "settings.json"),
 		}
 	})
 	return instance
+}
+
+func BodyLimitMB() int64 {
+	return bodyLimit.Load()
+}
+
+func BodyLimitBytes() int64 {
+	return BodyLimitMB() * 1024 * 1024
+}
+
+func LoadBodyLimit() error {
+	settings.Lock()
+	defer settings.Unlock()
+	limitMB, err := readBodyLimit(Get().SettingsFile)
+	if err != nil {
+		return err
+	}
+	bodyLimit.Store(limitMB)
+	return nil
+}
+
+func SetBodyLimitMB(limitMB int64) error {
+	if err := validateBodyLimit(limitMB); err != nil {
+		return err
+	}
+	settings.Lock()
+	defer settings.Unlock()
+	if err := writeBodyLimit(Get().SettingsFile, limitMB); err != nil {
+		return err
+	}
+	bodyLimit.Store(limitMB)
+	return nil
+}
+
+func readBodyLimit(path string) (int64, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return DefaultBodyLimitMB, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read settings: %w", err)
+	}
+
+	var settings struct {
+		BodyLimitMB int64 `json:"body_limit_mb"`
+	}
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return 0, fmt.Errorf("parse settings: %w", err)
+	}
+	if err := validateBodyLimit(settings.BodyLimitMB); err != nil {
+		return 0, err
+	}
+	return settings.BodyLimitMB, nil
+}
+
+func writeBodyLimit(path string, limitMB int64) error {
+	data, err := json.Marshal(struct {
+		BodyLimitMB int64 `json:"body_limit_mb"`
+	}{BodyLimitMB: limitMB})
+	if err != nil {
+		return fmt.Errorf("marshal settings: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return fmt.Errorf("create settings directory: %w", err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return fmt.Errorf("write settings: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("replace settings: %w", err)
+	}
+	return nil
+}
+
+func validateBodyLimit(limitMB int64) error {
+	if limitMB < MinBodyLimitMB || limitMB > MaxBodyLimitMB {
+		return fmt.Errorf("body limit must be between %d and %d MB", MinBodyLimitMB, MaxBodyLimitMB)
+	}
+	return nil
 }
 
 // executableDir 返回可执行文件所在目录；获取失败时回退到当前工作目录。

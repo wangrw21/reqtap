@@ -139,15 +139,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		ReqHeaders: headersToMap(r.Header),
 	}
 
-	if r.Body != nil {
-		body, err := readBodyWithLimit(r.Body, config.HookBodyLimit)
-		if err == nil {
-			entry.ReqBody = string(body)
-			r.Body = io.NopCloser(bytes.NewReader(body))
-		}
+	processHooks := p.captureRequestBody(r, entry)
+	var mockResp *http.Response
+	var shortCircuit, matched bool
+	if processHooks {
+		mockResp, shortCircuit, matched = p.engine.ProcessRequest(r)
 	}
-
-	mockResp, shortCircuit, matched := p.engine.ProcessRequest(r)
 	if matched {
 		entry.Hooked = true
 	}
@@ -157,9 +154,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		entry.Hooked = true
 		entry.StatusCode = mockResp.StatusCode
 		entry.RespHeaders = headersToMap(mockResp.Header)
-		body, _ := readBodyWithLimit(mockResp.Body, config.HookBodyLimit)
+		body, _, replay, err := captureBody(mockResp.Body, config.BodyLimitBytes())
+		if err != nil {
+			logx.Warnf("Proxy", "capture mock response body: %v", err)
+		}
 		entry.RespBody = string(body)
-		mockResp.Body = io.NopCloser(bytes.NewReader(body))
+		mockResp.Body = io.NopCloser(replay)
 		entry.Duration = time.Since(startTime).Milliseconds()
 		p.record(entry)
 		writeMockResponse(w, mockResp)
@@ -174,16 +174,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
-	p.engine.ProcessResponse(resp, r)
-
-	entry.StatusCode = resp.StatusCode
-	entry.RespHeaders = headersToMap(resp.Header)
-	rawBody, _ := readBodyWithLimit(resp.Body, config.HookBodyLimit)
-	body := decodeBodyForStorage(resp, rawBody)
-	setResponseBody(entry, resp.Header.Get("Content-Type"), body)
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	resp.ContentLength = int64(len(body))
-	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	p.captureResponse(resp, r, entry)
 	entry.Duration = time.Since(startTime).Milliseconds()
 
 	p.record(entry)
@@ -226,15 +217,73 @@ func (p *Proxy) record(entry *store.TrafficEntry) {
 	}
 }
 
-func readBodyWithLimit(body io.Reader, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+func (p *Proxy) captureRequestBody(req *http.Request, entry *store.TrafficEntry) bool {
+	if req.Body == nil || req.Body == http.NoBody {
+		return true
+	}
+	limit := config.BodyLimitBytes()
+	if req.ContentLength > limit {
+		return false
+	}
+	body, complete, replay, err := captureBody(req.Body, limit)
+	req.Body = io.NopCloser(replay)
+	entry.ReqBody = string(body)
 	if err != nil {
-		return nil, err
+		logx.Warnf("Proxy", "capture request body: %v", err)
 	}
-	if int64(len(data)) > limit {
-		return data[:limit], nil
+	return complete && err == nil
+}
+
+func (p *Proxy) captureResponse(resp *http.Response, req *http.Request, entry *store.TrafficEntry) {
+	limit := config.BodyLimitBytes()
+	var captured []byte
+	complete := resp.Body == nil || resp.Body == http.NoBody
+	if resp.ContentLength > limit {
+		complete = false
+	} else if !complete {
+		var replay io.Reader
+		var err error
+		captured, complete, replay, err = captureBody(resp.Body, limit)
+		resp.Body = io.NopCloser(replay)
+		if err != nil {
+			logx.Warnf("Proxy", "capture response body: %v", err)
+		}
 	}
-	return data, nil
+
+	if complete {
+		p.engine.ProcessResponse(resp, req)
+		captured, complete, replay, err := captureBody(resp.Body, limit)
+		resp.Body = io.NopCloser(replay)
+		if err != nil {
+			logx.Warnf("Proxy", "capture processed response body: %v", err)
+		}
+		if complete {
+			captured = decodeBodyForStorage(resp, captured)
+			resp.Body = io.NopCloser(bytes.NewReader(captured))
+			resp.ContentLength = int64(len(captured))
+			resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(captured)))
+		}
+	}
+
+	entry.StatusCode = resp.StatusCode
+	entry.RespHeaders = headersToMap(resp.Header)
+	setResponseBody(entry, resp.Header.Get("Content-Type"), captured)
+}
+
+func captureBody(body io.Reader, limit int64) ([]byte, bool, io.Reader, error) {
+	if body == nil {
+		return nil, true, bytes.NewReader(nil), nil
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	complete := err == nil && int64(len(data)) <= limit
+	captured := data
+	if int64(len(captured)) > limit {
+		captured = captured[:limit]
+	}
+	if complete {
+		return captured, true, bytes.NewReader(data), nil
+	}
+	return captured, false, io.MultiReader(bytes.NewReader(data), body), err
 }
 
 // decodeBodyForStorage 将响应体解压成明文，供流量记录 / 转发使用。
@@ -245,7 +294,8 @@ func decodeBodyForStorage(resp *http.Response, body []byte) []byte {
 	case "gzip":
 		gz, err := gzip.NewReader(bytes.NewReader(body))
 		if err == nil {
-			if decoded, err := io.ReadAll(io.LimitReader(gz, config.HookBodyLimit+1)); err == nil {
+			if decoded, err := io.ReadAll(io.LimitReader(gz, config.BodyLimitBytes()+1)); err == nil &&
+				int64(len(decoded)) <= config.BodyLimitBytes() {
 				gz.Close()
 				resp.Header.Del("Content-Encoding")
 				return decoded
@@ -265,8 +315,7 @@ func writeMockResponse(w http.ResponseWriter, resp *http.Response) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	if resp.Body != nil {
-		body, _ := io.ReadAll(resp.Body)
-		w.Write(body)
+		io.Copy(w, resp.Body)
 	}
 }
 
