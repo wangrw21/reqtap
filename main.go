@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,6 +16,14 @@ import (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "cert" {
+		if err := cert.RunCommand(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	cfg := config.Get()
 	logx.Infof("Main", "starting ReqTap...")
 	logx.Infof("Main", "proxy: %s", cfg.ProxyAddr)
@@ -59,14 +68,14 @@ func main() {
 		logx.Infof("Main", "日志已暂停")
 	}
 
-	px := proxy.New(ca, engine, trafficStore, logger)
-	if err := px.Start(); err != nil {
-		logx.Fatalf("Main", "start proxy: %v", err)
-	}
-
 	apiServer := api.NewServer(engine, trafficStore, ca, persistence, logger)
 	if err := apiServer.Start(); err != nil {
 		logx.Fatalf("Main", "start api: %v", err)
+	}
+
+	px := proxy.New(ca, engine, trafficStore, logger)
+	if err := px.Start(); err != nil {
+		logx.Fatalf("Main", "start proxy: %v", err)
 	}
 
 	logx.Infof("Main", "╔══════════════════════════════════════════╗")
@@ -74,6 +83,7 @@ func main() {
 	logx.Infof("Main", "╠══════════════════════════════════════════╣")
 	logx.Infof("Main", "║  系统代理: %s                  ║", cfg.ProxyAddr)
 	logx.Infof("Main", "║  Web 界面: http://%s                ║", cfg.APIAddr)
+	logx.Infof("Main", "║  CRL 地址: %s ║", cfg.CRLURL)
 	logx.Infof("Main", "║  CA 证书:  %s ║", ca.CertPath())
 	logx.Infof("Main", "╚══════════════════════════════════════════╝")
 	logx.Infof("Main", "提示：若 HTTPS 站点报证书错误，请以管理员身份运行本程序以自动安装 CA 证书")

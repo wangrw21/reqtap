@@ -3,12 +3,14 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
 const (
 	DefaultProxyAddr    = "0.0.0.0:9090"
 	DefaultAPIAddr      = "0.0.0.0:9091"
+	DefaultCRLURL       = "http://127.0.0.1:9091/api/ca/crl"
 	MaxBodySize         = 10 * 1024 * 1024 // 10MB
 	HookBodyLimit       = 5 * 1024 * 1024  // 5MB, larger bodies skip hook
 	MaxTrafficEntries   = 1000
@@ -16,16 +18,18 @@ const (
 )
 
 type Config struct {
-	ProxyAddr       string
-	APIAddr         string
-	DataDir         string
-	RulesFile       string
-	CADir           string
-	CACertFile      string
-	CAKeyFile       string
-	LogDir          string
-	LogFile         string
-	LogSettingsFile string
+	ProxyAddr        string
+	APIAddr          string
+	CRLURL           string
+	DataDir          string
+	RulesFile        string
+	CADir            string
+	CACertFile       string
+	CAKeyFile        string
+	CertificatesFile string
+	LogDir           string
+	LogFile          string
+	LogSettingsFile  string
 }
 
 var (
@@ -39,17 +43,23 @@ func Get() *Config {
 		dataDir := filepath.Join(baseDir, "data")
 		caDir := filepath.Join(dataDir, "ca")
 		logDir := filepath.Join(baseDir, "logs")
+		crlURL := strings.TrimSpace(os.Getenv("REQTAP_CRL_URL"))
+		if crlURL == "" {
+			crlURL = DefaultCRLURL
+		}
 		instance = &Config{
-			ProxyAddr:       DefaultProxyAddr,
-			APIAddr:         DefaultAPIAddr,
-			DataDir:         dataDir,
-			RulesFile:       filepath.Join(dataDir, "rules.json"),
-			CADir:           caDir,
-			CACertFile:      filepath.Join(caDir, "ca.crt"),
-			CAKeyFile:       filepath.Join(caDir, "ca.key"),
-			LogDir:          logDir,
-			LogFile:         filepath.Join(logDir, "app.log"),
-			LogSettingsFile: filepath.Join(dataDir, "logging.json"),
+			ProxyAddr:        DefaultProxyAddr,
+			APIAddr:          DefaultAPIAddr,
+			CRLURL:           crlURL,
+			DataDir:          dataDir,
+			RulesFile:        filepath.Join(dataDir, "rules.json"),
+			CADir:            caDir,
+			CACertFile:       filepath.Join(caDir, "ca.crt"),
+			CAKeyFile:        filepath.Join(caDir, "ca.key"),
+			CertificatesFile: filepath.Join(caDir, "certificates.json"),
+			LogDir:           logDir,
+			LogFile:          filepath.Join(logDir, "app.log"),
+			LogSettingsFile:  filepath.Join(dataDir, "logging.json"),
 		}
 	})
 	return instance

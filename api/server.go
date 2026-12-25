@@ -2,6 +2,8 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 
@@ -63,10 +65,13 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/api/ws", s.handleWebSocket)
 	mux.Handle("/", noCacheHandler(http.FileServer(ui.Assets())))
 
+	listener, err := net.Listen("tcp", s.apiAddr)
+	if err != nil {
+		return fmt.Errorf("listen API %s: %w", s.apiAddr, err)
+	}
 	logx.Infof("API", "listening on %s", s.apiAddr)
-
 	go func() {
-		if err := http.ListenAndServe(s.apiAddr, corsMiddleware(mux)); err != nil {
+		if err := http.Serve(listener, corsMiddleware(mux)); err != nil {
 			logx.Errorf("API", "serve error: %v", err)
 		}
 	}()
@@ -183,6 +188,22 @@ func (s *Server) handleRuleDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCA(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimPrefix(r.URL.Path, "/api/ca/")
 	switch action {
+	case "crl":
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		crl, err := s.ca.CRL()
+		if err != nil {
+			logx.Errorf("API", "generate CA CRL: %v", err)
+			http.Error(w, "Unable to generate CA revocation list", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/pkix-crl")
+		w.Header().Set("Cache-Control", "no-store")
+		if _, err := w.Write(crl); err != nil {
+			logx.Warnf("API", "write CA CRL: %v", err)
+		}
 	case "download":
 		w.Header().Set("Content-Type", "application/x-pem-file")
 		w.Header().Set("Content-Disposition", "attachment; filename=reqtap-ca.crt")

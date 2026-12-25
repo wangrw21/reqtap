@@ -8,23 +8,28 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"reqtap/config"
 )
 
 type CA struct {
-	cert    *x509.Certificate
-	key     *ecdsa.PrivateKey
-	certPEM []byte
+	cert      *x509.Certificate
+	key       *ecdsa.PrivateKey
+	certPEM   []byte
+	registry  *certificateRegistry
+	crlMu     sync.Mutex
+	crlDER    []byte
+	crlExpiry time.Time
 }
 
 func NewCA() (*CA, error) {
@@ -34,10 +39,34 @@ func NewCA() (*CA, error) {
 		return nil, fmt.Errorf("create ca dir: %w", err)
 	}
 
-	if fileExists(cfg.CACertFile) && fileExists(cfg.CAKeyFile) {
-		return loadCA()
+	certExists := fileExists(cfg.CACertFile)
+	keyExists := fileExists(cfg.CAKeyFile)
+	if certExists != keyExists {
+		return nil, errors.New("incomplete CA files; run `ReqTap.exe cert rotate` to replace the CA")
+	}
+	if certExists {
+		ca, err := loadCA()
+		if err != nil {
+			return nil, err
+		}
+		if !hasCRLDistributionPoint(ca.cert, cfg.CRLURL) || !fileExists(cfg.CertificatesFile) {
+			return nil, errors.New("existing CA or certificate registry does not match the configured CRL; run `ReqTap.exe cert rotate`, then run verify.ps1 to replace the trusted CA")
+		}
+		ca.registry, err = loadCertificateRegistry(cfg.CertificatesFile, ca.cert)
+		if err != nil {
+			return nil, fmt.Errorf("load certificate registry: %w", err)
+		}
+		return ca, nil
 	}
 
+	return generateCA()
+}
+
+// RotateCA replaces the current CA and starts a new certificate/revocation registry.
+func RotateCA() (*CA, error) {
+	if err := os.MkdirAll(config.Get().CADir, 0700); err != nil {
+		return nil, fmt.Errorf("create CA directory: %w", err)
+	}
 	return generateCA()
 }
 
@@ -67,10 +96,9 @@ func generateCA() (*CA, error) {
 		return nil, fmt.Errorf("generate serial: %w", err)
 	}
 
-	// CRL Distribution Points：提供一个无效的本地路径，
-	// 让 Windows 的吊销检查快速失败而非挂起阻塞。
-	// 这对通过 certutil 导入受信根的 CA 不强制 CRL，但可避免安全软件的额外延迟。
-	crlDP, _ := marshalCRLDistributionPoints([]string{"file:///ReqTap-local-ca.crl"})
+	if err := validateCRLURL(cfg.CRLURL); err != nil {
+		return nil, fmt.Errorf("validate CA CRL URL: %w", err)
+	}
 
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -86,7 +114,7 @@ func generateCA() (*CA, error) {
 		IsCA:                  true,
 		MaxPathLen:            0,
 		SubjectKeyId:          ski[:],
-		ExtraExtensions:       crlDP,
+		CRLDistributionPoints: []string{cfg.CRLURL},
 	}
 
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -114,10 +142,16 @@ func generateCA() (*CA, error) {
 		return nil, fmt.Errorf("write key file: %w", err)
 	}
 
+	registry, err := createCertificateRegistry(cfg.CertificatesFile, cert)
+	if err != nil {
+		return nil, fmt.Errorf("create certificate registry: %w", err)
+	}
+
 	return &CA{
-		cert:    cert,
-		key:     key,
-		certPEM: certPEM,
+		cert:     cert,
+		key:      key,
+		certPEM:  certPEM,
+		registry: registry,
 	}, nil
 }
 
@@ -214,8 +248,10 @@ func (ca *CA) CreateCert(commonName string) (*tls.Certificate, error) {
 		return nil, fmt.Errorf("generate serial: %w", err)
 	}
 
-	// CRL Distribution Points：避免 Windows 11 吊销检查阻塞
-	crlDP, _ := marshalCRLDistributionPoints([]string{"file:///ReqTap-local-ca.crl"})
+	crlURL := config.Get().CRLURL
+	if err := validateCRLURL(crlURL); err != nil {
+		return nil, fmt.Errorf("validate certificate CRL URL: %w", err)
+	}
 
 	template := &x509.Certificate{
 		SerialNumber: serial,
@@ -223,13 +259,13 @@ func (ca *CA) CreateCert(commonName string) (*tls.Certificate, error) {
 			Organization: []string{"ReqTap"},
 			CommonName:   commonName,
 		},
-		NotBefore:       time.Now().Add(-24 * time.Hour),
-		NotAfter:        time.Now().Add(365 * 24 * time.Hour),
-		KeyUsage:        x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		SubjectKeyId:    ski[:],
-		AuthorityKeyId:  ca.cert.SubjectKeyId,
-		ExtraExtensions: crlDP,
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SubjectKeyId:          ski[:],
+		AuthorityKeyId:        ca.cert.SubjectKeyId,
+		CRLDistributionPoints: []string{crlURL},
 	}
 
 	// 根据目标是否为 IP 地址来设置 SAN
@@ -243,6 +279,18 @@ func (ca *CA) CreateCert(commonName string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create cert: %w", err)
 	}
+	if ca.registry == nil {
+		return nil, errors.New("certificate registry is not initialized")
+	}
+	issuedAt := time.Now().UTC()
+	if err := ca.registry.recordIssued(CertificateRecord{
+		Serial:    serial.Text(16),
+		Host:      commonName,
+		IssuedAt:  issuedAt,
+		ExpiresAt: template.NotAfter,
+	}); err != nil {
+		return nil, fmt.Errorf("record issued certificate: %w", err)
+	}
 
 	// 包含完整证书链：叶子证书 + CA 证书
 	// Windows 11 需要完整链来验证，单独叶子证书可能导致 "unknown certificate" 错误
@@ -252,39 +300,74 @@ func (ca *CA) CreateCert(commonName string) (*tls.Certificate, error) {
 	}, nil
 }
 
-// marshalCRLDistributionPoints 构造 CRL Distribution Points 扩展。
-// 提供一个无效的本地路径，让 Windows 的吊销检查快速失败而非挂起。
-func marshalCRLDistributionPoints(urls []string) ([]pkix.Extension, error) {
-	// CRLDistributionPoints ::= SEQUENCE OF DistributionPoint
-	type distributionPointName struct {
-		FullName []asn1.RawValue `asn1:"optional,tag:0"`
-	}
-	type distributionPoint struct {
-		DistributionPoint distributionPointName `asn1:"optional,tag:0"`
-	}
+// CRL creates a signed CRL containing all persistently recorded revocations.
+func (ca *CA) CRL() ([]byte, error) {
+	ca.crlMu.Lock()
+	defer ca.crlMu.Unlock()
 
-	var dps []distributionPoint
-	for _, u := range urls {
-		uri, _ := asn1.Marshal(asn1.RawValue{Tag: 6, Bytes: []byte(u)}) // tag 6 = uniformResourceIdentifier
-		dps = append(dps, distributionPoint{
-			DistributionPoint: distributionPointName{
-				FullName: []asn1.RawValue{
-					{FullBytes: uri},
-				},
-			},
-		})
+	if ca.registry == nil {
+		return nil, errors.New("certificate registry is not initialized")
 	}
-
-	val, err := asn1.Marshal(dps)
+	now := time.Now().UTC()
+	if len(ca.crlDER) != 0 && now.Before(ca.crlExpiry.Add(-time.Minute)) {
+		return append([]byte(nil), ca.crlDER...), nil
+	}
+	number, entries, err := ca.registry.nextCRLSnapshot()
 	if err != nil {
-		return nil, fmt.Errorf("marshal crl dp: %w", err)
+		return nil, err
 	}
+	ca.crlExpiry = now.Add(5 * time.Minute)
+	template := &x509.RevocationList{
+		Number:                    big.NewInt(number),
+		ThisUpdate:                now.Add(-time.Minute),
+		NextUpdate:                ca.crlExpiry,
+		RevokedCertificateEntries: entries,
+	}
+	ca.crlDER, err = x509.CreateRevocationList(rand.Reader, template, ca.cert, ca.key)
+	if err != nil {
+		ca.crlDER = nil
+		return nil, err
+	}
+	return append([]byte(nil), ca.crlDER...), nil
+}
 
-	return []pkix.Extension{
-		{
-			Id:       asn1.ObjectIdentifier{2, 5, 29, 31}, // id-ce-cRLDistributionPoints
-			Critical: false,
-			Value:    val,
-		},
-	}, nil
+func (ca *CA) Certificates() []CertificateRecord {
+	if ca.registry == nil {
+		return nil
+	}
+	return ca.registry.list()
+}
+
+func (ca *CA) RevokeCertificate(serial string) error {
+	if ca.registry == nil {
+		return errors.New("certificate registry is not initialized")
+	}
+	ca.crlMu.Lock()
+	defer ca.crlMu.Unlock()
+	if err := ca.registry.revoke(serial, time.Now()); err != nil {
+		return err
+	}
+	ca.crlDER = nil
+	return nil
+}
+
+func hasCRLDistributionPoint(cert *x509.Certificate, expected string) bool {
+	for _, point := range cert.CRLDistributionPoints {
+		if point == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCRLURL(value string) error {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil ||
+		parsed.Path != "/api/ca/crl" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return fmt.Errorf("CRL URL must be an absolute HTTP URL ending in /api/ca/crl without credentials, query, or fragment: %q", value)
+	}
+	if parsed.Hostname() == "0.0.0.0" || parsed.Hostname() == "::" {
+		return errors.New("CRL URL host must be reachable by clients, not a wildcard bind address")
+	}
+	return nil
 }

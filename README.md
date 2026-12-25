@@ -68,6 +68,7 @@ go build -o ReqTap.exe .
 - 代理端口 `0.0.0.0:9090`（系统 HTTP 代理指向它）
 - API / Web UI 端口 `0.0.0.0:9091`（浏览器打开）
 - 首次启动会在 `data/ca/` 自动生成自签 CA 证书
+- CRL 默认通过 `http://127.0.0.1:9091/api/ca/crl` 提供
 
 ### 2. 配置系统代理
 
@@ -84,7 +85,45 @@ Web UI 设置页 → 下载 CA 证书 → 双击 → 安装到「本地计算机
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 ```
 
-> Windows 客户端若报 Schannel `0x80092012`（无法检查证书吊销状态），仅重复导入 CA 无法解决；`curl --ssl-no-revoke` 只能用于诊断，不建议作为长期绕过方式。
+旧版生成的 CA 使用了不可用的 CRL 地址。升级后若启动提示 CA 需要轮换，先关闭 ReqTap，再运行：
+
+```powershell
+.\ReqTap.exe cert rotate
+```
+
+然后重新启动 ReqTap，并在另一个 PowerShell 窗口运行：
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
+```
+
+`verify.ps1` 会清理旧 ReqTap 根证书并安装新 CA。Windows Schannel 报 `0x80092012` 时，不要只重复导入旧 CA；请确认新 CA 的 CRL 地址可访问。
+可用以下命令验证完整证书吊销检查（不要加 `--ssl-no-revoke`；成功时应收到 GitHub 的 HTTP 响应）：
+
+```powershell
+curl.exe -v --proxy http://127.0.0.1:9090 https://api.github.com/
+```
+
+### 证书吊销
+
+ReqTap 会把签发证书的序列号写入 `data/ca/certificates.json`。证书管理命令应在关闭 ReqTap 后运行，以避免和运行中的证书台账并发修改：
+
+```powershell
+.\ReqTap.exe cert list
+.\ReqTap.exe cert revoke <序列号十六进制>
+.\ReqTap.exe
+```
+
+撤销后重启 ReqTap，CRL 会包含该序列号；Windows 客户端从证书中的 CRL 地址获取更新。更换 CA 后，旧 CA 签发的证书整体失效，因此须重新信任新 CA。
+
+本机客户端默认使用 `127.0.0.1` CRL 地址。局域网客户端使用时，在轮换 CA 和每次启动 ReqTap 前，将 `REQTAP_CRL_URL` 设为客户端能访问的 ReqTap 主机地址，例如：
+
+```powershell
+$env:REQTAP_CRL_URL = "http://192.168.1.10:9091/api/ca/crl"
+.\ReqTap.exe
+```
+
+该 URL 必须使用可达的 HTTP 地址（CRL 检查发生在 TLS 信任建立前），并确保防火墙允许客户端访问 API 端口。改变 CRL URL 后需轮换 CA 并重新信任。
 
 ### 4. 用浏览器正常上网
 
@@ -265,6 +304,7 @@ UI 上不需要在「执行动作」下拉里选「转发副本」—— 它在�
 | DELETE | `/api/rules/{id}`    | 删除规则 |
 | PUT    | `/api/rules/{id}/toggle` | 切换规则启用状态 |
 | GET    | `/api/ca/download`   | 下载 CA 证书 (`reqtap-ca.crt`) |
+| GET    | `/api/ca/crl`        | 获取 CA 签名的吊销列表 |
 | GET    | `/api/status`        | 服务状态 |
 | WS     | `/api/ws`            | 流量实时推送 WebSocket |
 
@@ -374,6 +414,7 @@ forward 副本中由 ReqTap 自动注入的头：
 |---|---|---|
 | `ProxyAddr` | `127.0.0.1:9090` | 系统代理端口 |
 | `APIAddr`   | `127.0.0.1:9091` | Web UI + HTTP API 端口 |
+| `CRLURL` | `http://127.0.0.1:9091/api/ca/crl` | CRL 地址，可用环境变量 `REQTAP_CRL_URL` 覆盖 |
 | `MaxBodySize` | 10 MB | 单次 body 读取上限 |
 | `HookBodyLimit` | 5 MB | 超过此大小的 body 不经过 Hook 引擎，直接流式转发 |
 | `MaxTrafficEntries` | 1000 | 流量列表最多保留条数 |
@@ -403,6 +444,9 @@ reqtap/
 └── data/                # 运行时数据
     ├── rules.json       # 规则持久化
     └── ca/              # CA 证书
+        ├── ca.crt       # CA 证书
+        ├── ca.key       # CA 私钥
+        └── certificates.json # 签发证书序列号与撤销状态
 ```
 
 ---
